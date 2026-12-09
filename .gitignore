@@ -1,0 +1,23 @@
+# Rust Build Outputs
+/target/
+**/*.rs.bk
+*.pdb
+dist/
+coverage/
+
+# Local Config, Audit & Cache
+.hookwall/
+audit.jsonl
+*.bak
+.env
+.env.*
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local Agent Workspace Files (Never Commit)
+AGENTS.md
+PLAN.md

@@ -1,0 +1,22 @@
+[package]
+name = "hookwall"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+authors = ["JoeyZhou"]
+license = "Apache-2.0"
+description = "A <5MB, zero-dependency Rust real-time security firewall for AI coding agents."
+repository = "https://github.com/joey-zhou/hookwall"
+homepage = "https://github.com/joey-zhou/hookwall"
+readme = "README.md"
+keywords = ["security", "ai-agent", "firewall", "cli", "unicode"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+
+[profile.release]
+lto = true
+strip = true
+opt-level = "z"
+codegen-units = 1
+panic = "abort"
