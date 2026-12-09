@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🛡️ hookwall
+# hookwall
 
 **A `<5MB`, zero-dependency, memory-safe Rust real-time firewall for AI coding agents — intercepts invisible Unicode prompt injections, ChainDrop worms, Slopsquatting packages, and secret exfiltration in `<5ms`.**
 
@@ -15,35 +15,35 @@ English | [简体中文](./README_CN.md)
 
 ---
 
-## 🚨 What It Blocks
+## What It Blocks
 
 Modern autonomous coding agents read untrusted repositories, install packages, and run shell commands on your machine. **`hookwall`** is a single memory-safe Rust binary (`#![forbid(unsafe_code)]`) that attaches directly to your agent's native Pre-Tool / Post-Read lifecycle hooks and stops real-world attacks before execution:
 
 | Threat Vector | How the Attack Works | How `hookwall` Neutralizes It |
 |---|---|---|
-| **👻 Invisible Unicode Injection (`U+E0000`)** | Malicious instructions encoded in zero-width / Unicode Tag characters (`U+E0000–U+E007F`, BiDi overrides) hidden inside `README.md`, `SKILL.md`, or code comments. | Decodes hidden payloads in `<1ms`, reveals the exact concealed text in a high-contrast terminal alert, and blocks or sanitizes before it enters context. |
-| **🪱 ChainDrop / Config Persistence Worms** | Untrusted prompts trick the agent into modifying `.claude/settings.json`, `.cursor/`, `.git/hooks/`, `~/.bashrc`, or MCP configs to grant persistent RCE. | Enforces write-protection rules on sensitive agent config files, shell RC profiles, and Git hooks unless explicitly approved interactively. |
-| **📦 Slopsquatting & Malicious Packages** | Agents hallucinate non-existent package names (or follow poisoned instructions) that attackers register on npm / PyPI / crates.io days earlier. | Intercepts `npm install`, `pip install`, `uv add`, `cargo add`, and package CLI commands; flags ultra-young registries, typosquats, and suspicious install scripts. |
-| **🔑 Secret & Credential Exfiltration** | Poisoned tool outputs coax the agent into reading `~/.ssh/*`, `~/.aws/credentials`, `.env`, or piping tokens out via `curl`/`nc`/DNS. | Inspects both file-read targets and outbound shell commands with deterministic secret-pattern and exfil-sink rules (blocks `curl -d @.env`, base64 pipes, etc.). |
+| **Invisible Unicode Injection (`U+E0000`)** | Malicious instructions encoded in zero-width / Unicode Tag characters (`U+E0000–U+E007F`, BiDi overrides) hidden inside `README.md`, `SKILL.md`, or code comments. | Decodes hidden payloads in `<1ms`, reveals the exact concealed text in a high-contrast terminal alert, and blocks or sanitizes before it enters context. |
+| **ChainDrop / Config Persistence Worms** | Untrusted prompts trick the agent into modifying `.claude/settings.json`, `.cursor/`, `.git/hooks/`, `~/.bashrc`, or MCP configs to grant persistent RCE. | Enforces write-protection rules on sensitive agent config files, shell RC profiles, and Git hooks unless explicitly approved interactively. |
+| **Slopsquatting & Malicious Packages** | Agents hallucinate non-existent package names (or follow poisoned instructions) that attackers register on npm / PyPI / crates.io days earlier. | Intercepts `npm install`, `pip install`, `uv add`, `cargo add`, and package CLI commands; flags ultra-young registries, typosquats, and suspicious install scripts. |
+| **Secret & Credential Exfiltration** | Poisoned tool outputs coax the agent into reading `~/.ssh/*`, `~/.aws/credentials`, `.env`, or piping tokens out via `curl`/`nc`/DNS. | Inspects both file-read targets and outbound shell commands with deterministic secret-pattern and exfil-sink rules (blocks `curl -d @.env`, base64 pipes, etc.). |
 
 ---
 
-## 🤖 Supported Coding Agents
+## Supported Coding Agents
 
 One single `<5MB` static binary (`hookwall init`) auto-detects and installs native lifecycle hooks across major coding agents:
 
 | Agent | Hook Integration Point | Auto-Install (`hookwall init`) | Status |
 |---|---|:---:|---|
-| **Claude Code** | `PreToolUse` / `PostToolUse` (`settings.json`) | ✅ | Planned (M2) |
-| **OpenCode** | Tool & Shell Guard Hooks (`opencode.jsonc`) | ✅ | Planned (M2) |
-| **Codex CLI** | Exec / Approval Wrapper Hook | ✅ | Planned (M2) |
-| **Cursor** | `.cursor/hooks.json` (`beforeShellExecution` / `beforeReadFile`) | ✅ | Planned (M2) |
-| **Hermes Agent** | Pre-Tool Lifecycle Middleware | ✅ | Planned (M2) |
-| **OpenClaw** | `before_tool_call` / `tool_result_persist` / `message_received` | ✅ | Planned (M2) |
+| **Claude Code** | `PreToolUse` / `PostToolUse` (`settings.json`) | Yes | Planned (M2) |
+| **OpenCode** | Tool & Shell Guard Hooks (`opencode.jsonc`) | Yes | Planned (M2) |
+| **Codex CLI** | Exec / Approval Wrapper Hook | Yes | Planned (M2) |
+| **Cursor** | `.cursor/hooks.json` (`beforeShellExecution` / `beforeReadFile`) | Yes | Planned (M2) |
+| **Hermes Agent** | Pre-Tool Lifecycle Middleware | Yes | Planned (M2) |
+| **OpenClaw** | `before_tool_call` / `tool_result_persist` / `message_received` | Yes | Planned (M2) |
 
 ---
 
-## ⚡ 1-Line Install & Quick Start
+## 1-Line Install & Quick Start
 
 > **Note:** `hookwall` is currently in active initial development (v0.1 scaffold).
 
@@ -66,7 +66,7 @@ hookwall doctor
 
 ---
 
-## 🏗️ Architecture
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -89,7 +89,7 @@ For detailed threat models, hook JSON contracts, and sub-5ms latency guarantees,
 
 ---
 
-## 🗺️ Roadmap
+## Roadmap
 
 - [x] **M0**: Memory-safe Rust (`edition = "2021"`, `#![forbid(unsafe_code)]`) single-binary scaffold, size-optimized release profile (`<5MB`), and threat architecture specification
 - [ ] **M1**: Deterministic `<5ms` inspection core (Unicode Tag `U+E0000` decoder, ChainDrop path guard, shell exfil analyzer, Slopsquatting package verifier) + `hookwall scan`
@@ -98,6 +98,6 @@ For detailed threat models, hook JSON contracts, and sub-5ms latency guarantees,
 
 ---
 
-## 📄 License
+## License
 
 [Apache License 2.0](./LICENSE) © 2026 JoeyZhou
