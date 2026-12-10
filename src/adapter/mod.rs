@@ -117,10 +117,15 @@ pub fn read_json_object_or_empty(path: &Path, jsonc: bool) -> Result<Map<String,
     }
     let raw = fs::read_to_string(path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    if raw.trim().is_empty() {
+    let trimmed = raw.trim_start_matches('\u{FEFF}');
+    if trimmed.trim().is_empty() {
         return Ok(Map::new());
     }
-    let cleaned = if jsonc { strip_jsonc(&raw) } else { raw };
+    let cleaned = if jsonc {
+        strip_jsonc(trimmed)
+    } else {
+        trimmed.to_string()
+    };
     let val: Value = serde_json::from_str(&cleaned)
         .map_err(|err| format!("invalid JSON in {}: {err}", path.display()))?;
     val.as_object()

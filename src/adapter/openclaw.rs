@@ -50,9 +50,10 @@ impl AgentAdapter for OpenClawAdapter {
     }
 
     fn parse_event(&self, raw_json: &str) -> Result<HookEvent, String> {
+        let cleaned = raw_json.trim_start_matches('\u{FEFF}');
         let raw: Value =
-            serde_json::from_str(raw_json).map_err(|e| format!("invalid OpenClaw JSON: {e}"))?;
-        let mut event = HookEvent::from_json_str(raw_json, Some(SourceAgent::OpenClaw))?;
+            serde_json::from_str(cleaned).map_err(|e| format!("invalid OpenClaw JSON: {e}"))?;
+        let mut event = HookEvent::from_json_str(cleaned, Some(SourceAgent::OpenClaw))?;
 
         if let Some(obj) = raw.as_object() {
             if let Some(params) = obj.get("params").and_then(Value::as_object) {

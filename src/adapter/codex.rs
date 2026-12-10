@@ -46,9 +46,10 @@ impl AgentAdapter for CodexAdapter {
     }
 
     fn parse_event(&self, raw_json: &str) -> Result<HookEvent, String> {
+        let cleaned = raw_json.trim_start_matches('\u{FEFF}');
         let raw: Value =
-            serde_json::from_str(raw_json).map_err(|e| format!("invalid Codex JSON: {e}"))?;
-        let mut event = HookEvent::from_json_str(raw_json, Some(SourceAgent::Codex))?;
+            serde_json::from_str(cleaned).map_err(|e| format!("invalid Codex JSON: {e}"))?;
+        let mut event = HookEvent::from_json_str(cleaned, Some(SourceAgent::Codex))?;
 
         // Codex CLI exec payloads may supply `command` as an argv array `["bash", "-lc", "..."]`.
         if event.command.is_none() {

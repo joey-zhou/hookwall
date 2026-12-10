@@ -54,7 +54,7 @@ pub struct PolicyConfig {
     pub allowlist: AllowlistConfig,
     /// Optional per-rule severity/action overrides (e.g. `UNICODE_INVISIBLE_STEG = "warn"`).
     pub rules: HashMap<String, RuleAction>,
-    /// Optional M3 local loopback ONNX semantic guardrail configuration.
+    /// Optional local loopback ONNX semantic guardrail configuration.
     pub semantic: SemanticConfig,
 }
 
@@ -454,7 +454,7 @@ packages = []
 # UNICODE_INVISIBLE_STEG = "warn"
 
 [semantic]
-# Optional M3 local loopback ONNX semantic guardrail sidecar (disabled by default)
+# Optional local loopback ONNX semantic guardrail sidecar (disabled by default)
 enabled = false
 endpoint = "http://127.0.0.1:18090/scan"
 model_id = "joey-zhou/shield-onnx-bi"

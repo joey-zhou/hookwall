@@ -13,7 +13,7 @@ use crate::inspect::unicode::inspect_text;
 use crate::policy::PolicyConfig;
 use crate::semantic::{LoopbackSemanticClient, SemanticChecker, SemanticConfig};
 
-/// Runtime options controlling deterministic inspectors and optional M3 semantic escalation.
+/// Runtime options controlling deterministic inspectors and optional semantic escalation.
 #[derive(Debug, Clone)]
 pub struct InspectOptions {
     pub path_ctx: PathContext,
@@ -97,7 +97,7 @@ pub fn inspect_event_with_policy(
         findings.extend(inspect_package_command(cmd, &opts.pkg_config));
     }
 
-    // 4. Optional M3 local loopback ONNX semantic escalation (disabled by default; fail-open).
+    // 4. Optional local loopback ONNX semantic escalation (disabled by default; fail-open).
     let (mut decision, mut evaluated) = policy.evaluate(event, findings);
     if decision != Decision::Block && opts.semantic.enabled {
         if let Some(ref content) = event.content {

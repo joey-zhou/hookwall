@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run test suite
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Enforce <5MB binary size gate (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          SIZE=$(wc -c < target/release/hookwall)
+          echo "Release binary size: ${SIZE} bytes"
+          if [ "$SIZE" -ge 5242880 ]; then
+            echo "::error::Binary size ${SIZE} bytes exceeds 5MB gate"
+            exit 1
+          fi
+          ./target/release/hookwall version
+          ./target/release/hookwall scan src
+
+      - name: Enforce <5MB binary size gate (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $size = (Get-Item target\release\hookwall.exe).Length
+          Write-Output "Release binary size: $size bytes"
+          if ($size -ge 5242880) {
+            Write-Error "Binary size $size bytes exceeds 5MB gate"
+            exit 1
+          }
+          .\target\release\hookwall.exe version
+          .\target\release\hookwall.exe scan src

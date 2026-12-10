@@ -1,0 +1,116 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            bin: hookwall
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin: hookwall
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            bin: hookwall
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin: hookwall.exe
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl tools on Linux
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build static release binary
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Verify <5MB binary size gate and package (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          BIN_PATH="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          SIZE=$(wc -c < "$BIN_PATH")
+          echo "Binary size (${{ matrix.target }}): ${SIZE} bytes"
+          if [ "$SIZE" -ge 5242880 ]; then
+            echo "::error::Binary size ${SIZE} exceeds 5MB limit"
+            exit 1
+          fi
+          mkdir -p dist
+          tar -C "target/${{ matrix.target }}/release" -czf "dist/hookwall-${{ matrix.target }}.tar.gz" "${{ matrix.bin }}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "hookwall-${{ matrix.target }}.tar.gz" > "hookwall-${{ matrix.target }}.tar.gz.sha256")
+          else
+            (cd dist && shasum -a 256 "hookwall-${{ matrix.target }}.tar.gz" > "hookwall-${{ matrix.target }}.tar.gz.sha256")
+          fi
+
+      - name: Verify <5MB binary size gate and package (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $binPath = "target\${{ matrix.target }}\release\${{ matrix.bin }}"
+          $size = (Get-Item $binPath).Length
+          Write-Output "Binary size (${{ matrix.target }}): $size bytes"
+          if ($size -ge 5242880) {
+            Write-Error "Binary size $size exceeds 5MB limit"
+            exit 1
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $zipPath = "dist\hookwall-${{ matrix.target }}.zip"
+          Compress-Archive -Path $binPath -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
+          "$hash  hookwall-${{ matrix.target }}.zip" | Set-Content -NoNewline "$zipPath.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hookwall-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Combine SHA-256 checksums
+        run: |
+          cd artifacts
+          cat *.sha256 > checksums.txt
+          rm -f *.sha256
+          ls -la
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

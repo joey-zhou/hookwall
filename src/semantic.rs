@@ -4,13 +4,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::event::{Finding, Severity, ThreatCategory};
 
-/// Default loopback endpoint for an optional local offline ONNX semantic sidecar (M3).
+/// Default loopback endpoint for an optional local offline ONNX semantic sidecar.
 pub const DEFAULT_SEMANTIC_ENDPOINT: &str = "http://127.0.0.1:18090/scan";
 
-/// Default public HuggingFace ONNX guardrail model supported by the optional M3 sidecar.
+/// Default public HuggingFace ONNX guardrail model supported by the optional semantic sidecar.
 pub const DEFAULT_SEMANTIC_MODEL: &str = "joey-zhou/shield-onnx-bi";
 
-/// Configuration for the optional M3 loopback ONNX semantic guardrail sidecar.
+/// Configuration for the optional local loopback ONNX semantic guardrail sidecar.
 /// Disabled by default so the core binary carries zero ML runtime overhead.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SemanticConfig {
@@ -52,7 +52,7 @@ pub struct SemanticResponse {
     pub latency_ms: Option<u64>,
 }
 
-/// Optional semantic prompt-injection classifier interface reserved for M3 external sidecars.
+/// Optional semantic prompt-injection classifier interface for local offline sidecars.
 pub trait SemanticChecker {
     fn check_text(&self, text: &str, source: &str) -> Result<Option<Finding>, String>;
 }

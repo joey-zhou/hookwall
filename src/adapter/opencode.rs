@@ -56,9 +56,10 @@ impl AgentAdapter for OpenCodeAdapter {
     }
 
     fn parse_event(&self, raw_json: &str) -> Result<HookEvent, String> {
+        let cleaned = raw_json.trim_start_matches('\u{FEFF}');
         let raw: Value =
-            serde_json::from_str(raw_json).map_err(|e| format!("invalid OpenCode JSON: {e}"))?;
-        let mut event = HookEvent::from_json_str(raw_json, Some(SourceAgent::OpenCode))?;
+            serde_json::from_str(cleaned).map_err(|e| format!("invalid OpenCode JSON: {e}"))?;
+        let mut event = HookEvent::from_json_str(cleaned, Some(SourceAgent::OpenCode))?;
 
         if let Some(obj) = raw.as_object() {
             // OpenCode hooks may place arguments under `args` / `input` and results under `result`.

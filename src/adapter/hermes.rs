@@ -46,9 +46,10 @@ impl AgentAdapter for HermesAdapter {
     }
 
     fn parse_event(&self, raw_json: &str) -> Result<HookEvent, String> {
+        let cleaned = raw_json.trim_start_matches('\u{FEFF}');
         let raw: Value =
-            serde_json::from_str(raw_json).map_err(|e| format!("invalid Hermes JSON: {e}"))?;
-        let mut event = HookEvent::from_json_str(raw_json, Some(SourceAgent::Hermes))?;
+            serde_json::from_str(cleaned).map_err(|e| format!("invalid Hermes JSON: {e}"))?;
+        let mut event = HookEvent::from_json_str(cleaned, Some(SourceAgent::Hermes))?;
 
         if let Some(obj) = raw.as_object() {
             if let Some(args) = obj.get("arguments").and_then(Value::as_object) {

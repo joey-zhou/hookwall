@@ -89,8 +89,9 @@ pub struct HookEvent {
 impl HookEvent {
     /// Parse either canonical `HookEvent` JSON or common native agent hook envelopes.
     pub fn from_json_str(input: &str, agent_hint: Option<SourceAgent>) -> Result<Self, String> {
+        let cleaned = input.trim_start_matches('\u{FEFF}');
         let raw: Value =
-            serde_json::from_str(input).map_err(|err| format!("invalid JSON payload: {err}"))?;
+            serde_json::from_str(cleaned).map_err(|err| format!("invalid JSON payload: {err}"))?;
         let obj = raw
             .as_object()
             .ok_or_else(|| "hook payload must be a JSON object".to_string())?;
