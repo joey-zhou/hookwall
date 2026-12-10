@@ -10,6 +10,7 @@ use crate::inspect::pathguard::{inspect_path, PathAccess, PathContext};
 use crate::inspect::pkgcheck::{inspect_package_command, PkgCheckConfig};
 use crate::inspect::shell::inspect_shell;
 use crate::inspect::unicode::inspect_text;
+use crate::policy::PolicyConfig;
 use crate::semantic::{LoopbackSemanticClient, SemanticChecker, SemanticConfig};
 
 /// Runtime options controlling deterministic inspectors and optional M3 semantic escalation.
@@ -32,10 +33,31 @@ impl InspectOptions {
             semantic: SemanticConfig::default(),
         }
     }
+
+    pub fn from_policy(event: &HookEvent, policy: &PolicyConfig, offline: bool) -> Self {
+        let mut pkg_config = PkgCheckConfig::default();
+        if offline || !policy.network_pkg_check {
+            pkg_config.enable_network = false;
+        }
+        Self {
+            path_ctx: PathContext::current(event.cwd.as_deref()),
+            pkg_config,
+            semantic: policy.semantic.clone(),
+        }
+    }
 }
 
-/// Run the full deterministic `<5ms` hot-path inspection pipeline on a canonical `HookEvent`.
+/// Run the full deterministic `<5ms` hot-path inspection pipeline using default policy thresholds.
 pub fn inspect_event(event: &HookEvent, opts: &InspectOptions) -> InspectionReport {
+    inspect_event_with_policy(event, opts, &PolicyConfig::default())
+}
+
+/// Run the full deterministic pipeline and evaluate findings against user `PolicyConfig`.
+pub fn inspect_event_with_policy(
+    event: &HookEvent,
+    opts: &InspectOptions,
+    policy: &PolicyConfig,
+) -> InspectionReport {
     let started = Instant::now();
     let mut findings: Vec<Finding> = Vec::new();
 
@@ -76,7 +98,7 @@ pub fn inspect_event(event: &HookEvent, opts: &InspectOptions) -> InspectionRepo
     }
 
     // 4. Optional M3 local loopback ONNX semantic escalation (disabled by default; fail-open).
-    let mut decision = Decision::from_findings(&findings);
+    let (mut decision, mut evaluated) = policy.evaluate(event, findings);
     if decision != Decision::Block && opts.semantic.enabled {
         if let Some(ref content) = event.content {
             if let Ok(client) = LoopbackSemanticClient::new(opts.semantic.clone()) {
@@ -86,8 +108,10 @@ pub fn inspect_event(event: &HookEvent, opts: &InspectOptions) -> InspectionRepo
                     .map(String::as_str)
                     .unwrap_or("tool_output");
                 if let Ok(Some(semantic_finding)) = client.check_text(content, source) {
-                    findings.push(semantic_finding);
-                    decision = Decision::from_findings(&findings);
+                    evaluated.push(semantic_finding);
+                    let (new_decision, new_findings) = policy.evaluate(event, evaluated);
+                    decision = new_decision;
+                    evaluated = new_findings;
                 }
             }
         }
@@ -96,7 +120,7 @@ pub fn inspect_event(event: &HookEvent, opts: &InspectOptions) -> InspectionRepo
     let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
     InspectionReport {
         decision,
-        findings,
+        findings: evaluated,
         elapsed_us,
     }
 }

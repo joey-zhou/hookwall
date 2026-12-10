@@ -1,13 +1,21 @@
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::io::{self, Read};
-use std::path::Path;
-use std::process::ExitCode;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::Instant;
 
-use hookwall::event::{Decision, Finding, HookEvent, SourceAgent};
-use hookwall::inspect::{inspect_event, InspectOptions};
+use hookwall::adapter::{adapter_for, all_adapters, AgentAdapter};
+use hookwall::event::{Decision, HookEvent, Phase, SourceAgent};
+use hookwall::inspect::pathguard::detect_home_dir;
+use hookwall::inspect::{inspect_event_with_policy, InspectOptions};
+use hookwall::policy::{
+    append_audit_record, default_config_toml, verify_audit_chain, PolicyConfig,
+};
 use hookwall::scan::scan_path;
+use hookwall::ui::{color_enabled, render_guard_alert, render_scan_report};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -29,16 +37,9 @@ fn main() -> ExitCode {
         }
         "guard" => run_guard(&args[1..]),
         "scan" => run_scan(&args[1..]),
-        "init" | "uninstall" => {
-            println!(
-                "[hookwall] Multi-agent auto-wiring & backup-safe init/uninstall coming in M2."
-            );
-            ExitCode::SUCCESS
-        }
-        "doctor" => {
-            println!("[hookwall] Hook diagnostics & latency benchmark coming in M2.");
-            ExitCode::SUCCESS
-        }
+        "init" => run_init(&args[1..]),
+        "uninstall" => run_uninstall(&args[1..]),
+        "doctor" => run_doctor(&args[1..]),
         other => {
             eprintln!("[hookwall] unknown command: {other}\n");
             print_usage();
@@ -49,27 +50,49 @@ fn main() -> ExitCode {
 
 fn run_guard(args: &[String]) -> ExitCode {
     let mut agent_hint: Option<SourceAgent> = None;
+    let mut config_path: Option<PathBuf> = None;
+    let mut audit_path: Option<PathBuf> = None;
     let mut offline = false;
+    let mut no_audit = false;
     let mut json_output = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--agent" | "-a" => {
-                if let Some(val) = args.get(i + 1) {
-                    agent_hint = Some(SourceAgent::from_cli(val));
-                    i += 2;
-                    continue;
-                }
-                eprintln!("[hookwall] --agent requires a value");
-                return ExitCode::FAILURE;
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --agent requires a value");
+                    return ExitCode::FAILURE;
+                };
+                agent_hint = Some(SourceAgent::from_cli(val));
+                i += 2;
+                continue;
+            }
+            "--config" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --config requires a path");
+                    return ExitCode::FAILURE;
+                };
+                config_path = Some(PathBuf::from(val));
+                i += 2;
+                continue;
+            }
+            "--audit-log" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --audit-log requires a path");
+                    return ExitCode::FAILURE;
+                };
+                audit_path = Some(PathBuf::from(val));
+                i += 2;
+                continue;
             }
             "--offline" => offline = true,
+            "--no-audit" => no_audit = true,
             "--json" => json_output = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: hookwall guard [--agent <claude|opencode|cursor|codex|hermes|openclaw>] [--offline] [--json]\n\
-                     Reads a hook JSON payload from stdin, evaluates deterministic security rules, and exits 0 (allow) or 2 (block)."
+                    "Usage: hookwall guard [--agent <claude|opencode|cursor|openclaw|codex|hermes>] [--config <path>] [--audit-log <path>] [--offline] [--no-audit] [--json]\n\
+                     Reads a hook JSON payload from stdin, evaluates deterministic security rules & policy, and exits 0 (allow) or 2 (block)."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -81,33 +104,81 @@ fn run_guard(args: &[String]) -> ExitCode {
         i += 1;
     }
 
+    let policy = match config_path.as_deref() {
+        Some(path) => PolicyConfig::load_from_path(path),
+        None => PolicyConfig::load_default(),
+    };
+    let policy = match policy {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("[hookwall] policy warning: {err}");
+            PolicyConfig::default()
+        }
+    };
+
     let mut stdin_buf = String::new();
     if let Err(err) = io::stdin().read_to_string(&mut stdin_buf) {
         eprintln!("[hookwall] failed to read stdin: {err}");
-        return ExitCode::FAILURE;
+        return if policy.fail_open {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
 
     if stdin_buf.trim().is_empty() {
         return ExitCode::SUCCESS;
     }
 
-    let event = match HookEvent::from_json_str(&stdin_buf, agent_hint) {
+    let adapter = agent_hint.and_then(adapter_for);
+    let event_res = match adapter.as_deref() {
+        Some(adp) => adp.parse_event(&stdin_buf),
+        None => HookEvent::from_json_str(&stdin_buf, agent_hint),
+    };
+    let event = match event_res {
         Ok(ev) => ev,
         Err(err) => {
             eprintln!("[hookwall] {err}");
-            return ExitCode::FAILURE;
+            return if policy.fail_open {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
         }
     };
 
-    let opts = InspectOptions::for_event(&event, offline);
-    let report = inspect_event(&event, &opts);
+    let opts = InspectOptions::from_policy(&event, &policy, offline);
+    let report = inspect_event_with_policy(&event, &opts, &policy);
+
+    if policy.audit_enabled && !no_audit {
+        if let Some(log_path) = audit_path.or_else(PolicyConfig::default_audit_path) {
+            let _ = append_audit_record(
+                &log_path,
+                &event,
+                report.decision,
+                &report.findings,
+                report.elapsed_us,
+            );
+        }
+    }
 
     if json_output {
         if let Ok(serialized) = serde_json::to_string_pretty(&report) {
             println!("{serialized}");
         }
-    } else if !report.findings.is_empty() {
-        render_guard_alert(report.decision, &report.findings, report.elapsed_us);
+    } else {
+        if !report.findings.is_empty() {
+            let alert = render_guard_alert(&event, &report, color_enabled());
+            eprint!("{alert}");
+        }
+        if report.decision == Decision::Block {
+            let response_adapter = adapter.or_else(|| adapter_for(event.agent));
+            if let Some(adp) = response_adapter {
+                if let Some(block_json) = adp.format_response(&event, &report) {
+                    println!("{block_json}");
+                }
+            }
+        }
     }
 
     ExitCode::from(report.decision.exit_code())
@@ -148,42 +219,12 @@ fn run_scan(args: &[String]) -> ExitCode {
         if let Ok(serialized) = serde_json::to_string_pretty(&report) {
             println!("{serialized}");
         }
-    } else if report.findings.is_empty() {
-        println!(
-            "[hookwall] CLEAN: scanned {} text file(s) in {:.2}ms — 0 threats detected.",
-            report.files_scanned,
-            report.elapsed_us as f64 / 1000.0
-        );
     } else {
-        let use_color = use_ansi_color();
-        let (red, bold, reset) = color_codes(use_color);
-        eprintln!(
-            "{red}{bold}========================================================================{reset}"
-        );
-        eprintln!(
-            "{red}{bold}[HOOKWALL SCAN] {} threat(s) found across {} file(s) ({:.2}ms){reset}",
-            report.findings.len(),
-            report.files_scanned,
-            report.elapsed_us as f64 / 1000.0
-        );
-        eprintln!(
-            "{red}{bold}========================================================================{reset}"
-        );
-        for item in &report.findings {
-            eprintln!(
-                "  File    : {}\n  Rule    : {} ({})\n  Summary : {}",
-                item.path,
-                item.finding.rule_id,
-                item.finding.severity.as_str(),
-                item.finding.summary
-            );
-            if let Some(ref decoded) = item.finding.decoded_payload {
-                eprintln!("  Decoded : {decoded}");
-            }
-            if let Some(ref fix) = item.finding.remediation {
-                eprintln!("  Action  : {fix}");
-            }
-            eprintln!("------------------------------------------------------------------------");
+        let rendered = render_scan_report(&report, color_enabled());
+        if report.findings.is_empty() {
+            print!("{rendered}");
+        } else {
+            eprint!("{rendered}");
         }
     }
 
@@ -194,56 +235,424 @@ fn run_scan(args: &[String]) -> ExitCode {
     }
 }
 
-fn render_guard_alert(decision: Decision, findings: &[Finding], elapsed_us: u64) {
-    let use_color = use_ansi_color();
-    let (red, bold, reset) = color_codes(use_color);
-    let badge = match decision {
-        Decision::Block => "HOOKWALL BLOCKED",
-        Decision::Warn => "HOOKWALL WARNING",
-        Decision::Allow => "HOOKWALL NOTICE",
+fn run_init(args: &[String]) -> ExitCode {
+    let mut selected_agent: Option<String> = None;
+    let mut dry_run = false;
+    let mut skip_config = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--agent" | "-a" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --agent requires a value (or `all`)");
+                    return ExitCode::FAILURE;
+                };
+                selected_agent = Some(val.clone());
+                i += 2;
+                continue;
+            }
+            "--dry-run" => dry_run = true,
+            "--no-config" => skip_config = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: hookwall init [--agent <claude|opencode|cursor|openclaw|codex|hermes|all>] [--dry-run] [--no-config]\n\
+                     Auto-detects installed coding agents, creates timestamped .bak backups, and attaches hookwall lifecycle hooks."
+                );
+                return ExitCode::SUCCESS;
+            }
+            unknown => {
+                eprintln!("[hookwall] unknown init flag: {unknown}");
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(home) = detect_home_dir() else {
+        eprintln!("[hookwall] unable to determine user home directory");
+        return ExitCode::FAILURE;
     };
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let hookwall_bin = resolve_hookwall_bin();
 
-    eprintln!(
-        "{red}{bold}+----------------------------------------------------------------------+{reset}"
-    );
-    eprintln!(
-        "{red}{bold}| [{badge}] {} finding(s) | latency: {:.2}ms{reset}",
-        findings.len(),
-        elapsed_us as f64 / 1000.0
-    );
-    eprintln!(
-        "{red}{bold}+----------------------------------------------------------------------+{reset}"
-    );
-    for finding in findings {
-        eprintln!(
-            "  Rule    : {} ({})",
-            finding.rule_id,
-            finding.severity.as_str()
+    // Create default `~/.hookwall/config.toml` if absent (never overwrite user config).
+    if !skip_config && !dry_run {
+        let cfg_path = home.join(".hookwall").join("config.toml");
+        if !cfg_path.exists() {
+            if let Some(parent) = cfg_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if fs::write(&cfg_path, default_config_toml()).is_ok() {
+                println!("[hookwall] Created default policy: {}", cfg_path.display());
+            }
+        }
+    }
+
+    let targets = select_target_adapters(selected_agent.as_deref(), &home, &cwd, true);
+    if targets.is_empty() {
+        println!(
+            "[hookwall] No supported coding agents auto-detected. Use `hookwall init --agent <claude|opencode|cursor|openclaw|codex|hermes|all>` to wire explicitly."
         );
-        eprintln!("  Reason  : {}", finding.summary);
-        if let Some(ref decoded) = finding.decoded_payload {
-            eprintln!("  Decoded : {decoded}");
-        }
-        if let Some(ref evidence) = finding.evidence {
-            eprintln!("  Target  : {evidence}");
-        }
-        if let Some(ref fix) = finding.remediation {
-            eprintln!("  Hint    : {fix}");
-        }
-        eprintln!("------------------------------------------------------------------------");
+        return ExitCode::SUCCESS;
     }
-}
 
-fn use_ansi_color() -> bool {
-    env::var_os("NO_COLOR").is_none()
-}
+    let mut had_error = false;
+    for adapter in targets {
+        let cfg_path = adapter.config_path(&home, &cwd);
+        if dry_run {
+            let status = if adapter.is_wired(&home, &cwd) {
+                "already wired"
+            } else {
+                "would wire (with .bak backup if file exists)"
+            };
+            println!(
+                "[hookwall] [dry-run] {:<12} -> {} ({status})",
+                adapter.display_name(),
+                cfg_path.display()
+            );
+            continue;
+        }
 
-fn color_codes(enabled: bool) -> (&'static str, &'static str, &'static str) {
-    if enabled {
-        ("\x1b[31m", "\x1b[1m", "\x1b[0m")
+        match adapter.install(&home, &cwd, &hookwall_bin) {
+            Ok(outcome) => {
+                let bak_note = outcome
+                    .backup_path
+                    .as_ref()
+                    .map(|b| format!(" [backup: {}]", b.display()))
+                    .unwrap_or_default();
+                let tag = if outcome.changed { "WIRED" } else { "OK" };
+                println!(
+                    "[hookwall] [{tag:<5}] {:<12} -> {} ({}){bak_note}",
+                    adapter.display_name(),
+                    outcome.config_path.display(),
+                    outcome.detail
+                );
+            }
+            Err(err) => {
+                had_error = true;
+                eprintln!("[hookwall] [ERROR] {:<12} -> {err}", adapter.display_name());
+            }
+        }
+    }
+
+    if had_error {
+        ExitCode::FAILURE
     } else {
-        ("", "", "")
+        ExitCode::SUCCESS
     }
+}
+
+fn run_uninstall(args: &[String]) -> ExitCode {
+    let mut selected_agent: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--agent" | "-a" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --agent requires a value (or `all`)");
+                    return ExitCode::FAILURE;
+                };
+                selected_agent = Some(val.clone());
+                i += 2;
+                continue;
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: hookwall uninstall [--agent <claude|opencode|cursor|openclaw|codex|hermes|all>]\n\
+                     Cleanly removes hookwall hooks while preserving all other user hooks and creating .bak backups."
+                );
+                return ExitCode::SUCCESS;
+            }
+            unknown => {
+                eprintln!("[hookwall] unknown uninstall flag: {unknown}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let Some(home) = detect_home_dir() else {
+        eprintln!("[hookwall] unable to determine user home directory");
+        return ExitCode::FAILURE;
+    };
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    let targets = select_target_adapters(selected_agent.as_deref(), &home, &cwd, false);
+    let mut removed_any = false;
+    let mut had_error = false;
+
+    for adapter in targets {
+        match adapter.uninstall(&home, &cwd) {
+            Ok(outcome) => {
+                if outcome.changed {
+                    removed_any = true;
+                    let bak_note = outcome
+                        .backup_path
+                        .as_ref()
+                        .map(|b| format!(" [backup: {}]", b.display()))
+                        .unwrap_or_default();
+                    println!(
+                        "[hookwall] [REMOVED] {:<12} -> {} ({}){bak_note}",
+                        adapter.display_name(),
+                        outcome.config_path.display(),
+                        outcome.detail
+                    );
+                } else if selected_agent.is_some() {
+                    println!(
+                        "[hookwall] [SKIP   ] {:<12} -> {} ({})",
+                        adapter.display_name(),
+                        outcome.config_path.display(),
+                        outcome.detail
+                    );
+                }
+            }
+            Err(err) => {
+                had_error = true;
+                eprintln!(
+                    "[hookwall] [ERROR  ] {:<12} -> {err}",
+                    adapter.display_name()
+                );
+            }
+        }
+    }
+
+    if !removed_any && selected_agent.is_none() && !had_error {
+        println!("[hookwall] No wired hookwall agent hooks found to remove.");
+    }
+
+    if had_error {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn run_doctor(args: &[String]) -> ExitCode {
+    let mut config_override: Option<PathBuf> = None;
+    let mut audit_override: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --config requires a path");
+                    return ExitCode::FAILURE;
+                };
+                config_override = Some(PathBuf::from(val));
+                i += 2;
+                continue;
+            }
+            "--audit-log" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --audit-log requires a path");
+                    return ExitCode::FAILURE;
+                };
+                audit_override = Some(PathBuf::from(val));
+                i += 2;
+                continue;
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: hookwall doctor [--config <path>] [--audit-log <path>]\n\
+                     Verifies agent hook installations, policy validity, SHA-256 audit chain integrity, and hot-path latency."
+                );
+                return ExitCode::SUCCESS;
+            }
+            unknown => {
+                eprintln!("[hookwall] unknown doctor flag: {unknown}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let Some(home) = detect_home_dir() else {
+        eprintln!("[hookwall] unable to determine user home directory");
+        return ExitCode::FAILURE;
+    };
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    println!("hookwall doctor — v{VERSION} (#![forbid(unsafe_code)])");
+    println!("========================================================================");
+
+    // 1. Agent hook wiring table.
+    println!("Coding Agent Hooks:");
+    for adapter in all_adapters() {
+        let detected = adapter.detect_installed(&home, &cwd);
+        let wired = adapter.is_wired(&home, &cwd);
+        let cfg = adapter.config_path(&home, &cwd);
+        println!(
+            "  {:<13} | detected: {:<3} | hooked: {:<3} | {}",
+            adapter.display_name(),
+            if detected { "yes" } else { "no" },
+            if wired { "yes" } else { "no" },
+            cfg.display()
+        );
+    }
+
+    // 2. Policy configuration status.
+    println!("\nPolicy Config:");
+    let cfg_path = config_override.or_else(PolicyConfig::default_config_path);
+    let mut healthy = true;
+    match cfg_path.as_deref() {
+        Some(path) => match PolicyConfig::load_from_path(path) {
+            Ok(policy) => {
+                let state = if path.exists() {
+                    "loaded"
+                } else {
+                    "default (file not created yet)"
+                };
+                println!("  Path     : {} ({state})", path.display());
+                println!(
+                    "  Mode     : {} | fail_open: {} | min_block: {}",
+                    if policy.enforce { "enforce" } else { "audit" },
+                    policy.fail_open,
+                    policy.min_block_severity.as_str()
+                );
+                println!(
+                    "  Allowlist: {} path(s), {} domain(s), {} rule(s), {} package(s)",
+                    policy.allowlist.paths.len(),
+                    policy.allowlist.domains.len(),
+                    policy.allowlist.rules.len(),
+                    policy.allowlist.packages.len()
+                );
+                println!(
+                    "  Semantic : {} (model: {}, endpoint: {})",
+                    if policy.semantic.enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
+                    policy.semantic.model_id,
+                    policy.semantic.endpoint
+                );
+            }
+            Err(err) => {
+                healthy = false;
+                println!("  Path     : {} (ERROR: {err})", path.display());
+            }
+        },
+        None => println!("  Path     : <unavailable>"),
+    }
+
+    // 3. SHA-256 tamper-evident audit chain verification.
+    println!("\nAudit Log Integrity (SHA-256 Hash Chain):");
+    let audit_path = audit_override.or_else(PolicyConfig::default_audit_path);
+    match audit_path.as_deref() {
+        Some(path) => match verify_audit_chain(path) {
+            Ok(res) => {
+                if !res.valid {
+                    healthy = false;
+                }
+                println!("  Path     : {}", path.display());
+                println!(
+                    "  Status   : {} — {}",
+                    if res.valid { "OK" } else { "TAMPERED" },
+                    res.detail
+                );
+            }
+            Err(err) => {
+                healthy = false;
+                println!("  Path     : {} (ERROR: {err})", path.display());
+            }
+        },
+        None => println!("  Path     : <unavailable>"),
+    }
+
+    // 4. In-process deterministic engine & cold-start CLI latency benchmark.
+    println!("\nLatency Diagnostics (Target: <1ms local / <5ms end-to-end):");
+    let sample_event = HookEvent {
+        agent: SourceAgent::ClaudeCode,
+        phase: Phase::PreTool,
+        tool_name: "Bash".to_string(),
+        command: Some("git status && cargo test && curl http://localhost:8080/health".to_string()),
+        target_paths: vec!["src/main.rs".to_string()],
+        content: Some("# Normal docs\n团队协作：👨‍👩‍👧‍👦 OK\n".to_string()),
+        ..Default::default()
+    };
+    let policy = PolicyConfig::default();
+    let opts = InspectOptions::from_policy(&sample_event, &policy, true);
+    let _ = inspect_event_with_policy(&sample_event, &opts, &policy);
+    let iters = 100u32;
+    let started = Instant::now();
+    for _ in 0..iters {
+        let _ = inspect_event_with_policy(&sample_event, &opts, &policy);
+    }
+    let avg_us = started.elapsed().as_micros() as f64 / f64::from(iters);
+    println!(
+        "  Local Engine : {:.1} us avg ({:.3} ms over {iters} runs)",
+        avg_us,
+        avg_us / 1000.0
+    );
+
+    if let Some(proc_ms) = measure_guard_subprocess_ms() {
+        println!(
+            "  CLI Pipe E2E : {:.2} ms (min of 3 cold-start runs)",
+            proc_ms
+        );
+    }
+
+    if healthy {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn select_target_adapters(
+    agent_arg: Option<&str>,
+    home: &Path,
+    cwd: &Path,
+    auto_detect_only: bool,
+) -> Vec<Box<dyn AgentAdapter>> {
+    if let Some(raw) = agent_arg {
+        if raw.eq_ignore_ascii_case("all") {
+            return all_adapters();
+        }
+        let parsed = SourceAgent::from_cli(raw);
+        if let Some(adp) = adapter_for(parsed) {
+            return vec![adp];
+        }
+        eprintln!("[hookwall] unknown agent `{raw}` (supported: claude, opencode, cursor, openclaw, codex, hermes, all)");
+        return Vec::new();
+    }
+
+    all_adapters()
+        .into_iter()
+        .filter(|adp| !auto_detect_only || adp.detect_installed(home, cwd))
+        .collect()
+}
+
+fn resolve_hookwall_bin() -> String {
+    env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(String::from))
+        .unwrap_or_else(|| "hookwall".to_string())
+}
+
+fn measure_guard_subprocess_ms() -> Option<f64> {
+    let exe = env::current_exe().ok()?;
+    let payload = br#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git status"}}"#;
+    let mut best_ms: Option<f64> = None;
+
+    for _ in 0..3 {
+        let started = Instant::now();
+        let mut child = Command::new(&exe)
+            .args(["guard", "--agent", "claude", "--offline", "--no-audit"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload);
+        }
+        let _ = child.wait().ok()?;
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        best_ms = Some(best_ms.map_or(ms, |cur| cur.min(ms)));
+    }
+    best_ms
 }
 
 fn print_usage() {
@@ -252,10 +661,11 @@ fn print_usage() {
          Usage:\n  \
            hookwall <command> [flags]\n\n\
          Commands:\n  \
+           init       Detect installed coding agents and attach lifecycle hooks (auto .bak backup)\n  \
+           uninstall  Remove hookwall hooks while preserving existing user hooks\n  \
            guard      Evaluate a hook JSON event from stdin (exit 0 allow / exit 2 block)\n  \
            scan       Scan a directory or file for hidden Unicode payloads and unsafe configs\n  \
-           init       Detect installed coding agents and attach lifecycle hooks (M2)\n  \
-           doctor     Verify hook installations, config validity, and hot-path latency (M2)\n  \
+           doctor     Verify hook installations, policy, SHA-256 audit chain, and hot-path latency\n  \
            version    Print hookwall version\n"
     );
 }

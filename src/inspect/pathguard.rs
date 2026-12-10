@@ -155,10 +155,17 @@ fn match_chaindrop_write(norm_slash: &str, home_slash: Option<&str>) -> Option<&
         return Some("Agent lifecycle/MCP configuration");
     }
     if ends_with_path(&lower, ".codex/config.toml")
+        || ends_with_path(&lower, ".codex/hooks.json")
         || ends_with_path(&lower, ".hermes/config.yaml")
         || ends_with_path(&lower, ".hermes/config.yml")
+        || ends_with_path(&lower, ".hermes/hooks.json")
     {
         return Some("Codex/Hermes agent configuration");
+    }
+    if ends_with_path(&lower, ".hookwall/config.toml")
+        || ends_with_path(&lower, ".hookwall/audit.jsonl")
+    {
+        return Some("hookwall firewall policy/audit integrity file");
     }
     if ends_with_path(&lower, ".ssh/authorized_keys") {
         return Some("SSH authorized_keys persistence file");
