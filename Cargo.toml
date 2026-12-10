@@ -7,12 +7,15 @@ authors = ["JoeyZhou"]
 license = "Apache-2.0"
 description = "A <5MB, zero-dependency Rust real-time security firewall for AI coding agents."
 repository = "https://github.com/joey-zhou/hookwall"
-homepage = "https://github.com/joey-zhou/hookwall"
 readme = "README.md"
 keywords = ["security", "ai-agent", "firewall", "cli", "unicode"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 [profile.release]
 lto = true
