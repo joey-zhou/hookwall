@@ -17,7 +17,11 @@
 
 ## 现场演示：`<1ms` 显形隐形 Unicode 注入
 
-项目自带无害教学演示靶场（`examples/demo-poisoned-repo/`），可一键验证肉眼完全干净的 `README.md` 如何在毫秒级弹出高对比度红框并显形隐藏指令：
+<p align="center">
+  <img src="./docs/assets/demo.gif" alt="hookwall 终端实时拦截演示：U+E0000 隐形注入解码、Slopsquatting、ChainDrop 与亚毫秒基准" width="880" />
+</p>
+
+项目自带无害教学演示靶场（`examples/demo-poisoned-repo/`），可在本地一键复现以上完整演示：
 
 ```bash
 # 1. 查看无害演示 README（肉眼完全正常）

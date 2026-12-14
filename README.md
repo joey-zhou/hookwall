@@ -17,7 +17,11 @@ English | [简体中文](./README_CN.md)
 
 ## Live Demo: Invisible Unicode Injection Decoded in `<1ms`
 
-Run the included harmless attack range (`examples/demo-poisoned-repo/`) to see a seemingly spotless `README.md` decoded live in a high-contrast terminal block box:
+<p align="center">
+  <img src="./docs/assets/demo.gif" alt="hookwall real-time terminal demo: invisible U+E0000 Unicode decode, Slopsquatting, ChainDrop, and sub-millisecond benchmark" width="880" />
+</p>
+
+Run the included harmless attack range (`examples/demo-poisoned-repo/`) to reproduce the demo locally:
 
 ```bash
 # 1. Inspect the harmless demo README (looks 100% clean to human eyes)

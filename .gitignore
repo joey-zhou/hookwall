@@ -18,6 +18,7 @@ audit.jsonl
 .DS_Store
 Thumbs.db
 
-# Local Agent Workspace Files (Never Commit)
+# Local Agent Workspace & Preview Outputs (Never Commit)
 AGENTS.md
 PLAN.md
+outputs/
