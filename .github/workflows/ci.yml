@@ -32,6 +32,9 @@ jobs:
       - name: Run test suite
         run: cargo test
 
+      - name: Verify <1ms release hot-path benchmark
+        run: cargo test --release --test adversarial deterministic_hot_path_stays_under_one_millisecond
+
       - name: Build release binary
         run: cargo build --release
 

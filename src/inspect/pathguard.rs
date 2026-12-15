@@ -364,6 +364,13 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 /// Canonicalize the deepest existing ancestor so symlinks pointing into `~/.ssh` or `~/.claude`
 /// are always uncovered, even when the final target filename does not exist yet.
 fn resolve_existing_symlinks(path: &Path) -> PathBuf {
+    // On macOS, `/home` and `/net` are kernel `autofs` mountpoints where `canonicalize` on
+    // non-existent subpaths (e.g. Linux container paths) stalls ~100ms in `automountd`.
+    #[cfg(target_os = "macos")]
+    if path.starts_with("/home") || path.starts_with("/net") {
+        return path.to_path_buf();
+    }
+
     if let Ok(canon) = fs::canonicalize(path) {
         return strip_windows_verbatim(canon);
     }
