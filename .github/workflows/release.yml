@@ -85,7 +85,7 @@ jobs:
           $zipPath = "dist\hookwall-${{ matrix.target }}.zip"
           Compress-Archive -Path $binPath -DestinationPath $zipPath -Force
           $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
-          "$hash  hookwall-${{ matrix.target }}.zip" | Set-Content -NoNewline "$zipPath.sha256"
+          "$hash  hookwall-${{ matrix.target }}.zip`n" | Set-Content -NoNewline -Encoding Ascii "$zipPath.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -105,9 +105,9 @@ jobs:
       - name: Combine SHA-256 checksums
         run: |
           cd artifacts
-          cat *.sha256 > checksums.txt
+          awk 1 *.sha256 > checksums.txt
           rm -f *.sha256
-          ls -la
+          cat checksums.txt
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
