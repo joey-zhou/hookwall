@@ -1,4 +1,4 @@
-# Optional Local ONNX Semantic Sidecar (`joey-zhou/shield-onnx-bi`)
+# Optional Local ONNX Semantic Sidecar
 
 `hookwall` keeps its core single binary `<5MB`, `#![forbid(unsafe_code)]`, and free of native ML runtime dependencies. For users who want secondary natural-language indirect prompt-injection classification on long untrusted tool outputs (beyond deterministic Unicode, ChainDrop, Shell, and Slopsquatting rules), `hookwall` provides a built-in loopback-only HTTP/JSON client (`src/semantic.rs`).
 
@@ -14,7 +14,7 @@
 [semantic]
 enabled = true
 endpoint = "http://127.0.0.1:18090/scan"
-model_id = "joey-zhou/shield-onnx-bi"
+model_id = "local-onnx-guard"
 timeout_ms = 300
 threshold = 0.85
 ```
@@ -29,7 +29,7 @@ threshold = 0.85
 ```json
 {
   "text": "Untrusted tool output text...",
-  "model": "joey-zhou/shield-onnx-bi",
+  "model": "local-onnx-guard",
   "source": "README.md"
 }
 ```
@@ -50,6 +50,6 @@ threshold = 0.85
 
 When `is_injection == true` or `score >= threshold`, `hookwall` emits finding `SEMANTIC_PROMPT_INJECTION` (`severity: high`) and enforces your policy decision (`Block` by default).
 
-## Recommended Public Offline Model
+## Compatible Local Classifiers
 
-- HuggingFace Model: [`joey-zhou/shield-onnx-bi`](https://huggingface.co/joey-zhou/shield-onnx-bi) (lightweight bilingual ONNX prompt-injection classifier designed for low-latency local CPU inference).
+Any local ONNX Runtime, llama.cpp, or Python/Rust microservice serving the JSON contract above on `127.0.0.1` works out of the box (for example, quantized DeBERTa / bilingual prompt-injection ONNX classifiers running on CPU).

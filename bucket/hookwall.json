@@ -1,0 +1,26 @@
+{
+    "version": "0.1.0",
+    "description": "A <5MB, zero-dependency, memory-safe Rust real-time security firewall for AI coding agents.",
+    "homepage": "https://github.com/joey-zhou/hookwall",
+    "license": "Apache-2.0",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/joey-zhou/hookwall/releases/download/v0.1.0/hookwall-x86_64-pc-windows-msvc.zip",
+            "hash": "c25996d8fa4a3ed40346c78be8970607a78cb51f797a606355124e325c5635f1"
+        }
+    },
+    "bin": "hookwall.exe",
+    "checkver": {
+        "github": "https://github.com/joey-zhou/hookwall"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/joey-zhou/hookwall/releases/download/v$version/hookwall-x86_64-pc-windows-msvc.zip",
+                "hash": {
+                    "url": "https://github.com/joey-zhou/hookwall/releases/download/v$version/checksums.txt"
+                }
+            }
+        }
+    }
+}

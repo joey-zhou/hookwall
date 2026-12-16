@@ -4,6 +4,8 @@
 
 **A `<5MB` (`1.83MB` measured), zero-dependency, memory-safe Rust real-time firewall for AI coding agents — intercepts invisible Unicode (`U+E0000`) prompt injections, ChainDrop worms, Slopsquatting packages, and secret exfiltration in `<1ms`.**
 
+[![Crates.io](https://img.shields.io/crates/v/hookwall.svg)](https://crates.io/crates/hookwall)
+[![CI](https://github.com/joey-zhou/hookwall/actions/workflows/ci.yml/badge.svg)](https://github.com/joey-zhou/hookwall/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2021%20%7C%20forbid(unsafe__code)-DEA584.svg)](https://www.rust-lang.org/)
 [![Binary Size](https://img.shields.io/badge/Binary-1.83MB%20Static-brightgreen.svg)](#benchmarks)
@@ -85,11 +87,12 @@ One single static binary (`hookwall init`) auto-detects installed agents, create
 # macOS / Linux (static binary with SHA-256 verification)
 curl -fsSL https://raw.githubusercontent.com/joey-zhou/hookwall/main/install.sh | sh
 
-# Windows PowerShell
+# Windows PowerShell (or via Scoop)
 irm https://raw.githubusercontent.com/joey-zhou/hookwall/main/install.ps1 | iex
+scoop install https://raw.githubusercontent.com/joey-zhou/hookwall/main/bucket/hookwall.json
 
-# Or build directly from source (requires Rust >= 1.82)
-cargo install --path .
+# Or install from crates.io via Cargo (requires Rust >= 1.82)
+cargo install hookwall
 ```
 
 ```bash
@@ -128,13 +131,13 @@ Measured with `cargo build --release` (`lto = true`, `strip = true`, `opt-level 
 
 ## Optional Local ONNX Semantic Guardrail
 
-`hookwall` ships with **zero ML runtime dependencies** so the core binary stays under `2MB`. If you also want secondary natural-language indirect prompt-injection scoring on untrusted tool outputs, enable the loopback-only HTTP/JSON sidecar in `~/.hookwall/config.toml` paired with the public HuggingFace ONNX model [`joey-zhou/shield-onnx-bi`](https://huggingface.co/joey-zhou/shield-onnx-bi):
+`hookwall` ships with **zero ML runtime dependencies** so the core binary stays under `2MB`. If you also want secondary natural-language indirect prompt-injection scoring on untrusted tool outputs, enable the loopback-only HTTP/JSON sidecar in `~/.hookwall/config.toml` paired with any compatible local offline ONNX prompt-injection classifier:
 
 ```toml
 [semantic]
 enabled = true
 endpoint = "http://127.0.0.1:18090/scan"
-model_id = "joey-zhou/shield-onnx-bi"
+model_id = "local-onnx-guard"
 timeout_ms = 300
 threshold = 0.85
 ```
@@ -148,7 +151,7 @@ See [docs/SEMANTIC_SIDECAR.md](./docs/SEMANTIC_SIDECAR.md) for the full loopback
 - [x] **Memory-Safe Static Binary**: Rust (`edition = "2021"`, `#![forbid(unsafe_code)]`) with size-optimized release profile (`<5MB`, zero `tokio`/`openssl`)
 - [x] **Deterministic `<1ms` Inspection Core**: Unicode Tag (`U+E0000`) decoder, BiDi/VS/ZWSP detector, ChainDrop path guard, shell exfil analyzer, Slopsquatting package verifier, and `hookwall scan`
 - [x] **6-Agent Auto-Wiring & Tamper-Evident Audit**: `hookwall init` / `uninstall` / `doctor` with `.bak` backups across Claude Code, OpenCode, Cursor, OpenClaw, Codex, and Hermes + `~/.hookwall/config.toml` + SHA-256 hash-chained `audit.jsonl` + high-contrast terminal threat decode UI
-- [x] **Demo Range, Cross-Platform Release & Semantic Sidecar**: Harmless demo poisoned repo (`examples/demo-poisoned-repo/`), 4-target static release workflows + `install.sh` / `install.ps1`, and loopback-only ONNX semantic guardrail interface (`joey-zhou/shield-onnx-bi`)
+- [x] **Demo Range, Cross-Platform Release & Semantic Sidecar**: Harmless demo poisoned repo (`examples/demo-poisoned-repo/`), 4-target static release workflows + `install.sh` / `install.ps1` / Scoop manifest, and loopback-only ONNX semantic guardrail interface
 
 ---
 

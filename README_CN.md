@@ -4,6 +4,8 @@
 
 **`<5MB`（实测 `1.83MB`）零依赖、内存安全的 Rust 单二进制 AI 编程代理实时防火墙 —— `<1ms` 拦截隐藏 Unicode (`U+E0000`) 注入、ChainDrop 配置蠕虫、Slopsquatting 幻觉包与密钥外泄。**
 
+[![Crates.io](https://img.shields.io/crates/v/hookwall.svg)](https://crates.io/crates/hookwall)
+[![CI](https://github.com/joey-zhou/hookwall/actions/workflows/ci.yml/badge.svg)](https://github.com/joey-zhou/hookwall/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2021%20%7C%20forbid(unsafe__code)-DEA584.svg)](https://www.rust-lang.org/)
 [![Binary Size](https://img.shields.io/badge/Binary-1.83MB%20Static-brightgreen.svg)](#实测基准)
@@ -85,11 +87,12 @@ hookwall scan examples/demo-poisoned-repo
 # macOS / Linux（一行预编译静态二进制安装，含 SHA-256 校验）
 curl -fsSL https://raw.githubusercontent.com/joey-zhou/hookwall/main/install.sh | sh
 
-# Windows PowerShell
+# Windows PowerShell（或使用 Scoop）
 irm https://raw.githubusercontent.com/joey-zhou/hookwall/main/install.ps1 | iex
+scoop install https://raw.githubusercontent.com/joey-zhou/hookwall/main/bucket/hookwall.json
 
-# 或从源码编译安装（需 Rust >= 1.82）
-cargo install --path .
+# 或直接通过 Cargo 从 crates.io 安装（需 Rust >= 1.82）
+cargo install hookwall
 ```
 
 ```bash
@@ -128,13 +131,13 @@ hookwall uninstall
 
 ## 可选本地离线 ONNX 语义防火墙
 
-`hookwall` 核心二进制保持 **零 ML 运行时依赖**（`<2MB`）。如需对长文本工具输出追加自然语言间接注入二级语义复核，可在 `~/.hookwall/config.toml` 中开启仅限本机回环的 Loopback Sidecar 接口，无缝对接公开 HuggingFace 模型 [`joey-zhou/shield-onnx-bi`](https://huggingface.co/joey-zhou/shield-onnx-bi)：
+`hookwall` 核心二进制保持 **零 ML 运行时依赖**（`<2MB`）。如需对长文本工具输出追加自然语言间接注入二级语义复核，可在 `~/.hookwall/config.toml` 中开启仅限本机回环的 Loopback Sidecar 接口，对接任意兼容该 HTTP/JSON 协议的本地离线 ONNX 语义分类器：
 
 ```toml
 [semantic]
 enabled = true
 endpoint = "http://127.0.0.1:18090/scan"
-model_id = "joey-zhou/shield-onnx-bi"
+model_id = "local-onnx-guard"
 timeout_ms = 300
 threshold = 0.85
 ```
@@ -148,7 +151,7 @@ threshold = 0.85
 - [x] **纯安全静态单二进制**：Rust（`edition = "2021"`、`#![forbid(unsafe_code)]`）极致体积编译配置（`<5MB`，零 `tokio`/`openssl`）
 - [x] **确定性 `<1ms` 检测内核**：Unicode `U+E0000` 解码、BiDi/VS/零宽检测、ChainDrop 写保护、Shell 外泄剖析、Slopsquatting 核验与 `hookwall scan`
 - [x] **6 大 Agent 自动挂钩与防篡改审计**：支持 Claude Code、OpenCode、Cursor、OpenClaw、Codex、Hermes 的 `.bak` 无损挂钩/卸载与 `doctor` 诊断 + `~/.hookwall/config.toml` 策略 + SHA-256 哈希链 `audit.jsonl` + 终端红框并列解码 UI
-- [x] **演示靶场、四平台发布与可选语义侧车**：无害演示攻击靶场（`examples/demo-poisoned-repo/`）、四平台静态发布工作流与 `install.sh` / `install.ps1`，以及仅限本机回环的 ONNX 语义护栏接口（`joey-zhou/shield-onnx-bi`）
+- [x] **演示靶场、四平台发布与可选语义侧车**：无害演示攻击靶场（`examples/demo-poisoned-repo/`）、四平台静态发布工作流与 `install.sh` / `install.ps1` / Scoop 清单，以及仅限本机回环的 ONNX 语义护栏接口
 
 ---
 
