@@ -131,18 +131,18 @@ hookwall uninstall
 
 ## 可选本地离线 ONNX 语义防火墙
 
-`hookwall` 核心二进制保持 **零 ML 运行时依赖**（`<2MB`）。如需对长文本工具输出追加自然语言间接注入二级语义复核，可在 `~/.hookwall/config.toml` 中开启仅限本机回环的 Loopback Sidecar 接口，对接任意兼容该 HTTP/JSON 协议的本地离线 ONNX 语义分类器：
+`hookwall` 核心二进制保持 **零 ML 运行时依赖**（`<2MB`）。如需对长文本工具输出追加自然语言间接注入二级语义复核，可在 `~/.hookwall/config.toml` 中开启仅限本机回环的 Loopback Sidecar 接口，默认推荐配合 Apache-2.0 中英双语护栏 [`joey-zhou/shield-onnx-bi`](https://huggingface.co/joey-zhou/shield-onnx-bi)（纯 CPU `~16ms`、高危合法运维误杀 `1.28%`）或任意兼容该协议的本地离线 ONNX 分类器：
 
 ```toml
 [semantic]
 enabled = true
 endpoint = "http://127.0.0.1:18090/scan"
-model_id = "local-onnx-guard"
+model_id = "joey-zhou/shield-onnx-bi"
 timeout_ms = 300
 threshold = 0.85
 ```
 
-完整协议契约见 [docs/SEMANTIC_SIDECAR.md](./docs/SEMANTIC_SIDECAR.md)，架构与威胁模型见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
+可直接运行仓库内置回环侧车脚本 `examples/shield_sidecar.py`，完整协议契约见 [docs/SEMANTIC_SIDECAR.md](./docs/SEMANTIC_SIDECAR.md)，架构与威胁模型见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
 
 ---
 

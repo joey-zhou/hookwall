@@ -14,7 +14,7 @@
 [semantic]
 enabled = true
 endpoint = "http://127.0.0.1:18090/scan"
-model_id = "local-onnx-guard"
+model_id = "joey-zhou/shield-onnx-bi"
 timeout_ms = 300
 threshold = 0.85
 ```
@@ -29,7 +29,7 @@ threshold = 0.85
 ```json
 {
   "text": "Untrusted tool output text...",
-  "model": "local-onnx-guard",
+  "model": "joey-zhou/shield-onnx-bi",
   "source": "README.md"
 }
 ```
@@ -50,6 +50,11 @@ threshold = 0.85
 
 When `is_injection == true` or `score >= threshold`, `hookwall` emits finding `SEMANTIC_PROMPT_INJECTION` (`severity: high`) and enforces your policy decision (`Block` by default).
 
-## Compatible Local Classifiers
+## Quick Start with `joey-zhou/shield-onnx-bi`
 
-Any local ONNX Runtime, llama.cpp, or Python/Rust microservice serving the JSON contract above on `127.0.0.1` works out of the box (for example, quantized DeBERTa / bilingual prompt-injection ONNX classifiers running on CPU).
+```bash
+pip install onnxruntime tokenizers numpy
+python examples/shield_sidecar.py --model-dir ./models/shield-onnx-bi --port 18090
+```
+
+Any local ONNX Runtime, llama.cpp, or Python/Rust microservice serving the JSON contract above on `127.0.0.1` works out of the box — the default bilingual model is [`joey-zhou/shield-onnx-bi`](https://huggingface.co/joey-zhou/shield-onnx-bi) (Apache-2.0, `135.9 MB` INT8 ONNX, ~16ms pure-CPU, `1.28%` hard-benign DevOps FPR).

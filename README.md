@@ -131,18 +131,18 @@ Measured with `cargo build --release` (`lto = true`, `strip = true`, `opt-level 
 
 ## Optional Local ONNX Semantic Guardrail
 
-`hookwall` ships with **zero ML runtime dependencies** so the core binary stays under `2MB`. If you also want secondary natural-language indirect prompt-injection scoring on untrusted tool outputs, enable the loopback-only HTTP/JSON sidecar in `~/.hookwall/config.toml` paired with any compatible local offline ONNX prompt-injection classifier:
+`hookwall` ships with **zero ML runtime dependencies** so the core binary stays under `2MB`. If you also want secondary natural-language indirect prompt-injection scoring on untrusted tool outputs, enable the loopback-only HTTP/JSON sidecar in `~/.hookwall/config.toml` paired with the Apache-2.0 bilingual guardrail [`joey-zhou/shield-onnx-bi`](https://huggingface.co/joey-zhou/shield-onnx-bi) (`16ms` pure-CPU, `1.28%` hard-benign DevOps FPR) or any compatible local ONNX classifier:
 
 ```toml
 [semantic]
 enabled = true
 endpoint = "http://127.0.0.1:18090/scan"
-model_id = "local-onnx-guard"
+model_id = "joey-zhou/shield-onnx-bi"
 timeout_ms = 300
 threshold = 0.85
 ```
 
-See [docs/SEMANTIC_SIDECAR.md](./docs/SEMANTIC_SIDECAR.md) for the full loopback contract and [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for threat models and architecture details.
+Start the included loopback sidecar (`examples/shield_sidecar.py`) or see [docs/SEMANTIC_SIDECAR.md](./docs/SEMANTIC_SIDECAR.md) for the full contract and [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for threat models.
 
 ---
 
