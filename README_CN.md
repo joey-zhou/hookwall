@@ -10,6 +10,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2021%20%7C%20forbid(unsafe__code)-DEA584.svg)](https://www.rust-lang.org/)
 [![Binary Size](https://img.shields.io/badge/Binary-1.83MB%20Static-brightgreen.svg)](#实测基准)
 [![Hot Path](https://img.shields.io/badge/Local%20Engine-0.12ms%20Avg-blueviolet.svg)](#实测基准)
+[![Mobile Twin](https://img.shields.io/badge/Android%20双子星-scrcpy--shield-0F766E.svg)](https://github.com/joey-zhou/scrcpy-shield)
 
 [English](./README.md) | 简体中文
 
@@ -152,6 +153,15 @@ threshold = 0.85
 - [x] **确定性 `<1ms` 检测内核**：Unicode `U+E0000` 解码、BiDi/VS/零宽检测、ChainDrop 写保护、Shell 外泄剖析、Slopsquatting 核验与 `hookwall scan`
 - [x] **6 大 Agent 自动挂钩与防篡改审计**：支持 Claude Code、OpenCode、Cursor、OpenClaw、Codex、Hermes 的 `.bak` 无损挂钩/卸载与 `doctor` 诊断 + `~/.hookwall/config.toml` 策略 + SHA-256 哈希链 `audit.jsonl` + 终端红框并列解码 UI
 - [x] **演示靶场、四平台发布与可选语义侧车**：无害演示攻击靶场（`examples/demo-poisoned-repo/`）、四平台静态发布工作流与 `install.sh` / `install.ps1` / Scoop 清单，以及仅限本机回环的 ONNX 语义护栏接口
+
+---
+
+## Rust AI Agent 安全双子星生态
+
+| 项目 | 防护战场 | 共同架构基因 |
+|---|---|---|
+| **[`hookwall`](https://github.com/joey-zhou/hookwall)** | **PC 端 AI 编程代理防火墙**（Shell 管道、密钥外泄、隐形 `U+E0000` 注入、幻觉包、ChainDrop） | `<5MB` 纯安全 Rust 单二进制 + `127.0.0.1:18090` ONNX 侧车协议 |
+| **[`scrcpy-shield`](https://github.com/joey-zhou/scrcpy-shield)** | **Android 端 AI 控屏防火墙**（`scrcpy` 60fps WebCodecs HUD、MCP 压缩无障碍树、黑屏保险箱、红十字审批） | `<2MB` 纯安全 Rust 单二进制 + 共享 `joey-zhou/shield-onnx-bi` 环回协议 |
 
 ---
 

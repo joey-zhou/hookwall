@@ -10,6 +10,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2021%20%7C%20forbid(unsafe__code)-DEA584.svg)](https://www.rust-lang.org/)
 [![Binary Size](https://img.shields.io/badge/Binary-1.83MB%20Static-brightgreen.svg)](#benchmarks)
 [![Hot Path](https://img.shields.io/badge/Local%20Engine-0.12ms%20Avg-blueviolet.svg)](#benchmarks)
+[![Mobile Twin](https://img.shields.io/badge/Android%20Twin-scrcpy--shield-0F766E.svg)](https://github.com/joey-zhou/scrcpy-shield)
 
 English | [简体中文](./README_CN.md)
 
@@ -152,6 +153,15 @@ Start the included loopback sidecar (`examples/shield_sidecar.py`) or see [docs/
 - [x] **Deterministic `<1ms` Inspection Core**: Unicode Tag (`U+E0000`) decoder, BiDi/VS/ZWSP detector, ChainDrop path guard, shell exfil analyzer, Slopsquatting package verifier, and `hookwall scan`
 - [x] **6-Agent Auto-Wiring & Tamper-Evident Audit**: `hookwall init` / `uninstall` / `doctor` with `.bak` backups across Claude Code, OpenCode, Cursor, OpenClaw, Codex, and Hermes + `~/.hookwall/config.toml` + SHA-256 hash-chained `audit.jsonl` + high-contrast terminal threat decode UI
 - [x] **Demo Range, Cross-Platform Release & Semantic Sidecar**: Harmless demo poisoned repo (`examples/demo-poisoned-repo/`), 4-target static release workflows + `install.sh` / `install.ps1` / Scoop manifest, and loopback-only ONNX semantic guardrail interface
+
+---
+
+## Ecosystem: Rust AI Agent Security Twins
+
+| Project | Scope | Shared Philosophy |
+|---|---|---|
+| **[`hookwall`](https://github.com/joey-zhou/hookwall)** | **Desktop AI Coding Agents** (Shell, Files, Unicode `U+E0000`, Slopsquatting, ChainDrop) | `<5MB` `#![forbid(unsafe_code)]` Rust binary + `127.0.0.1:18090` ONNX sidecar contract |
+| **[`scrcpy-shield`](https://github.com/joey-zhou/scrcpy-shield)** | **Mobile Android AI Agents** (`scrcpy` 60fps WebCodecs HUD, MCP UI Tree, Protected App Vault, Red-Crosshair Gate) | `<2MB` `#![forbid(unsafe_code)]` Rust binary + shared `joey-zhou/shield-onnx-bi` loopback contract |
 
 ---
 
