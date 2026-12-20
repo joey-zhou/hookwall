@@ -109,6 +109,11 @@ hookwall scan ./some-untrusted-repo
 # Verify hook status, TOML policy, SHA-256 audit hash chain, and hot-path latency
 hookwall doctor
 
+# Allowlist a trusted path, domain, rule, or package from your own terminal (auto .bak backup)
+hookwall allow --path .env.test --domain api.internal.local
+hookwall allow list
+hookwall allow remove --path .env.test
+
 # Cleanly remove hookwall entries while preserving existing user hooks
 hookwall uninstall
 ```

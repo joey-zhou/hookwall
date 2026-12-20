@@ -83,15 +83,11 @@ pub fn render_guard_alert(event: &HookEvent, report: &InspectionReport, use_colo
         render_finding_body(&mut out, finding, vbar, &palette);
     }
 
-    // Allowlist & manual override guidance (never suggests unsafe env bypass).
+    // Allowlist & manual override guidance (always directs the human to their own terminal).
     out.push_str(&format!("{}{mid_border}{}\n", palette.frame, palette.reset));
-    let first_rule = report
-        .findings
-        .first()
-        .map(|f| f.rule_id.as_str())
-        .unwrap_or("RULE_ID");
+    let allow_hint = suggested_allow_command(event, report.findings.first());
     out.push_str(&format!(
-        "{}{vbar}{} {}Allowlist:{} Add `{first_rule}` or path/domain under ~/.hookwall/config.toml [allowlist]\n",
+        "{}{vbar}{} {}Allowlist:{} Run `{allow_hint}` in your own terminal (auto-backs up ~/.hookwall/config.toml)\n",
         palette.frame, palette.reset, palette.dim, palette.reset
     ));
     out.push_str(&format!("{}{bot_border}{}\n", palette.frame, palette.reset));
@@ -236,6 +232,77 @@ fn visible_original_preview(event: &HookEvent) -> Option<String> {
     }
 }
 
+fn suggested_allow_command(event: &HookEvent, finding: Option<&Finding>) -> String {
+    let Some(f) = finding else {
+        return "hookwall allow --rule <RULE_ID>".to_string();
+    };
+    match f.rule_id.as_str() {
+        "SECRET_FILE_READ" | "SECRET_FILE_WRITE" | "CHAINDROP_CONFIG_WRITE" => {
+            if let Some(path) = event.target_paths.first() {
+                return format!("hookwall allow --path {path}");
+            }
+            format!("hookwall allow --rule {}", f.rule_id)
+        }
+        "PKG_TYPOSQUAT" | "PKG_TOO_NEW" | "PKG_NOT_FOUND" => {
+            if let Some(pkg) = extract_backtick_token(&f.summary) {
+                return format!("hookwall allow --package {pkg}");
+            }
+            format!("hookwall allow --rule {}", f.rule_id)
+        }
+        "SHELL_SECRET_EXFIL" => {
+            if let Some(host) = event
+                .command
+                .as_deref()
+                .and_then(first_non_local_host_in_cmd)
+            {
+                return format!("hookwall allow --domain {host}");
+            }
+            format!("hookwall allow --rule {}", f.rule_id)
+        }
+        "CHAINDROP_FIREWALL_TAMPER" => {
+            "hookwall allow --path <target>  # must be run by you, never by the agent".to_string()
+        }
+        _ => format!("hookwall allow --rule {}", f.rule_id),
+    }
+}
+
+fn extract_backtick_token(text: &str) -> Option<&str> {
+    let (_, rest) = text.split_once('`')?;
+    let (token, _) = rest.split_once('`')?;
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+fn first_non_local_host_in_cmd(cmd: &str) -> Option<String> {
+    for tok in cmd.split_whitespace() {
+        let cleaned = tok.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')' | ';'));
+        let lower = cleaned.to_ascii_lowercase();
+        let Some(rest) = lower
+            .strip_prefix("https://")
+            .or_else(|| lower.strip_prefix("http://"))
+        else {
+            continue;
+        };
+        let host = rest
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .rsplit('@')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("");
+        if !host.is_empty() && !matches!(host, "localhost" | "127.0.0.1" | "::1") {
+            return Some(host.to_string());
+        }
+    }
+    None
+}
+
 fn headline_for_rule(rule_id: &str) -> &'static str {
     match rule_id {
         "UNICODE_TAG_INJECTION" => "Invisible Unicode Injection (U+E0000)",
@@ -243,6 +310,7 @@ fn headline_for_rule(rule_id: &str) -> &'static str {
         "UNICODE_VS_SMUGGLING" => "Variation Selector Payload Smuggling",
         "UNICODE_INVISIBLE_STEG" => "Zero-Width Invisible Steganography",
         "CHAINDROP_CONFIG_WRITE" => "ChainDrop Persistence Write Blocked",
+        "CHAINDROP_FIREWALL_TAMPER" => "Firewall Policy Tampering Blocked",
         "SECRET_FILE_READ" | "SECRET_FILE_WRITE" => "Sensitive Credential File Protected",
         "SHELL_SECRET_EXFIL" => "Outbound Credential Exfiltration Blocked",
         "SHELL_PIPE_TO_EXEC" => "Remote Pipe-to-Shell Execution Blocked",

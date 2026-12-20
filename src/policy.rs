@@ -434,6 +434,292 @@ pub fn verify_audit_chain(path: &Path) -> Result<AuditVerifyResult, String> {
     })
 }
 
+/// Category of an allowlist entry managed by `hookwall allow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowKind {
+    Path,
+    Domain,
+    Rule,
+    Package,
+}
+
+impl AllowKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Path => "path",
+            Self::Domain => "domain",
+            Self::Rule => "rule",
+            Self::Package => "package",
+        }
+    }
+}
+
+/// Mutation operation applied to `~/.hookwall/config.toml` `[allowlist]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowMutation {
+    Add,
+    Remove,
+}
+
+/// Outcome returned by `update_allowlist`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowUpdateOutcome {
+    pub changed: bool,
+    pub normalized_value: String,
+    pub config_path: PathBuf,
+    pub backup_path: Option<PathBuf>,
+}
+
+/// True when a positional CLI argument looks like a hookwall rule identifier (e.g. `PKG_NOT_FOUND`).
+pub fn looks_like_rule_id(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.len() < 4 || !s.contains('_') {
+        return false;
+    }
+    let upper = s.to_ascii_uppercase();
+    if !upper
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return false;
+    }
+    const PREFIXES: &[&str] = &[
+        "UNICODE_",
+        "CHAINDROP_",
+        "SECRET_",
+        "SHELL_",
+        "PKG_",
+        "SEMANTIC_",
+        "REPO_",
+    ];
+    PREFIXES.iter().any(|p| upper.starts_with(p))
+}
+
+/// Normalize and validate an allowlist entry before writing it into `config.toml`.
+pub fn normalize_allow_value(kind: AllowKind, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{} value cannot be empty", kind.as_str()));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("allowlist value must not contain newlines or control characters".to_string());
+    }
+
+    match kind {
+        AllowKind::Path => {
+            let norm = trimmed.replace('\\', "/");
+            if matches!(norm.as_str(), "*" | "**" | "/*" | "/**" | "./*") {
+                return Err(format!(
+                    "refusing blanket path wildcard `{norm}` (set `enforce = false` in config.toml for audit-only mode)"
+                ));
+            }
+            Ok(norm)
+        }
+        AllowKind::Domain => {
+            let lower = trimmed.to_ascii_lowercase();
+            let without_scheme = lower
+                .strip_prefix("https://")
+                .or_else(|| lower.strip_prefix("http://"))
+                .unwrap_or(&lower);
+            let authority = without_scheme.split('/').next().unwrap_or("");
+            let host = authority
+                .rsplit('@')
+                .next()
+                .unwrap_or(authority)
+                .split(':')
+                .next()
+                .unwrap_or("");
+            if host.is_empty()
+                || host.chars().any(char::is_whitespace)
+                || matches!(host, "*" | "*.*" | ".")
+            {
+                return Err(format!(
+                    "invalid or overly broad domain `{trimmed}` (specify an exact host or `*.example.com`)"
+                ));
+            }
+            Ok(host.to_string())
+        }
+        AllowKind::Rule => {
+            let upper = trimmed.to_ascii_uppercase();
+            if !upper
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            {
+                return Err(format!(
+                    "invalid rule ID `{trimmed}` (expected uppercase letters, digits, and `_`)"
+                ));
+            }
+            Ok(upper)
+        }
+        AllowKind::Package => {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.chars().any(char::is_whitespace) || lower == "*" {
+                return Err(format!("invalid package name `{trimmed}`"));
+            }
+            Ok(lower)
+        }
+    }
+}
+
+/// Losslessly add or remove an entry in `~/.hookwall/config.toml` `[allowlist]`, preserving
+/// comments/other sections, verifying TOML round-trip, and creating a timestamped `.bak` backup.
+pub fn update_allowlist(
+    config_path: &Path,
+    kind: AllowKind,
+    raw_value: &str,
+    mutation: AllowMutation,
+) -> Result<AllowUpdateOutcome, String> {
+    let normalized_value = normalize_allow_value(kind, raw_value)?;
+
+    let raw_toml = if config_path.exists() {
+        fs::read_to_string(config_path)
+            .map_err(|err| format!("failed to read {}: {err}", config_path.display()))?
+    } else {
+        default_config_toml().to_string()
+    };
+
+    let mut policy: PolicyConfig = toml::from_str(&raw_toml)
+        .map_err(|err| format!("invalid TOML in {}: {err}", config_path.display()))?;
+
+    let target_list = match kind {
+        AllowKind::Path => &mut policy.allowlist.paths,
+        AllowKind::Domain => &mut policy.allowlist.domains,
+        AllowKind::Rule => &mut policy.allowlist.rules,
+        AllowKind::Package => &mut policy.allowlist.packages,
+    };
+
+    let changed = match mutation {
+        AllowMutation::Add => {
+            if target_list
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&normalized_value))
+            {
+                false
+            } else {
+                target_list.push(normalized_value.clone());
+                true
+            }
+        }
+        AllowMutation::Remove => {
+            let before = target_list.len();
+            target_list.retain(|existing| !existing.eq_ignore_ascii_case(&normalized_value));
+            target_list.len() != before
+        }
+    };
+
+    if !changed {
+        return Ok(AllowUpdateOutcome {
+            changed: false,
+            normalized_value,
+            config_path: config_path.to_path_buf(),
+            backup_path: None,
+        });
+    }
+
+    let updated = replace_allowlist_section(&raw_toml, &policy.allowlist);
+
+    // Self-verify round-trip TOML validity before touching disk.
+    toml::from_str::<PolicyConfig>(&updated)
+        .map_err(|err| format!("internal error generating valid TOML: {err}"))?;
+
+    let backup_path = crate::adapter::backup_existing_file(config_path)?;
+    write_text_atomic(config_path, &updated)?;
+
+    Ok(AllowUpdateOutcome {
+        changed: true,
+        normalized_value,
+        config_path: config_path.to_path_buf(),
+        backup_path,
+    })
+}
+
+fn replace_allowlist_section(raw_toml: &str, allowlist: &AllowlistConfig) -> String {
+    let rendered = format!(
+        "[allowlist]\npaths = {}\ndomains = {}\nrules = {}\npackages = {}\n",
+        format_toml_string_array(&allowlist.paths),
+        format_toml_string_array(&allowlist.domains),
+        format_toml_string_array(&allowlist.rules),
+        format_toml_string_array(&allowlist.packages),
+    );
+
+    let lines: Vec<&str> = raw_toml.lines().collect();
+    let start_idx = lines.iter().position(|line| {
+        let trimmed = line.trim();
+        let header = trimmed.split('#').next().unwrap_or("").trim();
+        header == "[allowlist]"
+    });
+
+    let Some(start) = start_idx else {
+        let mut out = raw_toml.trim_end().to_string();
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&rendered);
+        return out;
+    };
+
+    let mut end = start + 1;
+    while end < lines.len() {
+        let trimmed = lines[end].trim();
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[") || trimmed.starts_with("[[") {
+            break;
+        }
+        end += 1;
+    }
+
+    let mut out = String::with_capacity(raw_toml.len() + rendered.len());
+    for line in &lines[..start] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(&rendered);
+    if end < lines.len() {
+        out.push('\n');
+        for line in &lines[end..] {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn format_toml_string_array(items: &[String]) -> String {
+    if items.is_empty() {
+        return "[]".to_string();
+    }
+    let quoted: Vec<String> = items
+        .iter()
+        .map(|s| serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")))
+        .collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create directory {}: {err}", parent.display()))?;
+    }
+    let tmp_name = format!(
+        ".{}.hookwall.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config"),
+        std::process::id()
+    );
+    let tmp_path = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(tmp_name);
+    fs::write(&tmp_path, content.as_bytes())
+        .map_err(|err| format!("failed to write temp file {}: {err}", tmp_path.display()))?;
+    if fs::rename(&tmp_path, path).is_err() {
+        let res = fs::write(path, content.as_bytes());
+        let _ = fs::remove_file(&tmp_path);
+        res.map_err(|err| format!("failed to update {}: {err}", path.display()))?;
+    }
+    Ok(())
+}
+
 /// Generate a documented default `~/.hookwall/config.toml` template.
 pub fn default_config_toml() -> &'static str {
     r#"# hookwall firewall configuration (~/.hookwall/config.toml)
@@ -725,5 +1011,85 @@ mod tests {
         assert_eq!(bad.broken_at_seq, Some(1));
 
         let _ = fs::remove_file(&audit_path);
+    }
+
+    #[test]
+    fn allowlist_update_preserves_comments_creates_backup_and_rejects_wildcards() {
+        let dir = std::env::temp_dir().join(format!("hookwall_allow_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+
+        let initial = r#"# User custom comment
+fail_open = false
+enforce = true
+
+[allowlist]
+paths = [".env.local"]
+domains = []
+rules = []
+packages = []
+
+[rules]
+# Keep my override
+UNICODE_INVISIBLE_STEG = "warn"
+"#;
+        fs::write(&cfg_path, initial).unwrap();
+
+        // Reject overly broad wildcards and control characters.
+        assert!(update_allowlist(&cfg_path, AllowKind::Path, "*", AllowMutation::Add).is_err());
+        assert!(update_allowlist(&cfg_path, AllowKind::Domain, "*.*", AllowMutation::Add).is_err());
+        assert!(
+            update_allowlist(&cfg_path, AllowKind::Rule, "BAD\nLINE", AllowMutation::Add).is_err()
+        );
+
+        // Domain input strips scheme/path/port and creates a .bak backup.
+        let added = update_allowlist(
+            &cfg_path,
+            AllowKind::Domain,
+            "https://API.Internal.Example:8443/v1/hook",
+            AllowMutation::Add,
+        )
+        .unwrap();
+        assert!(added.changed);
+        assert_eq!(added.normalized_value, "api.internal.example");
+        assert!(added.backup_path.as_ref().is_some_and(|p| p.exists()));
+
+        // Second add is idempotent and writes no redundant backup.
+        let dup = update_allowlist(
+            &cfg_path,
+            AllowKind::Domain,
+            "api.internal.example",
+            AllowMutation::Add,
+        )
+        .unwrap();
+        assert!(!dup.changed);
+        assert!(dup.backup_path.is_none());
+
+        // Comments and sibling `[rules]` section remain intact after mutation.
+        let raw_after = fs::read_to_string(&cfg_path).unwrap();
+        assert!(raw_after.contains("# User custom comment"));
+        assert!(raw_after.contains("# Keep my override"));
+        let reloaded = PolicyConfig::load_from_path(&cfg_path).unwrap();
+        assert_eq!(reloaded.allowlist.paths, vec![".env.local"]);
+        assert_eq!(reloaded.allowlist.domains, vec!["api.internal.example"]);
+        assert_eq!(
+            reloaded.rules.get("UNICODE_INVISIBLE_STEG"),
+            Some(&RuleAction::Warn)
+        );
+
+        // Remove cleans out the entry cleanly.
+        let removed = update_allowlist(
+            &cfg_path,
+            AllowKind::Domain,
+            "api.internal.example",
+            AllowMutation::Remove,
+        )
+        .unwrap();
+        assert!(removed.changed);
+        let after_rm = PolicyConfig::load_from_path(&cfg_path).unwrap();
+        assert!(after_rm.allowlist.domains.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

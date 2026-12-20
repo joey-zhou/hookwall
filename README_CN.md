@@ -109,6 +109,11 @@ hookwall scan ./some-untrusted-repo
 # 检查各 Agent 挂钩状态、TOML 策略、SHA-256 审计哈希链与热路径耗时基准
 hookwall doctor
 
+# 在本机终端一键加白可信路径、域名、规则或包（自动 .bak 备份；Agent 无法自行调用）
+hookwall allow --path .env.test --domain api.internal.local
+hookwall allow list
+hookwall allow remove --path .env.test
+
 # 无损移除 hookwall 钩子并保留用户原有其他配置
 hookwall uninstall
 ```

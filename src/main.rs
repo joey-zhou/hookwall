@@ -12,7 +12,8 @@ use hookwall::event::{Decision, HookEvent, Phase, SourceAgent};
 use hookwall::inspect::pathguard::detect_home_dir;
 use hookwall::inspect::{inspect_event_with_policy, InspectOptions};
 use hookwall::policy::{
-    append_audit_record, default_config_toml, verify_audit_chain, PolicyConfig,
+    append_audit_record, default_config_toml, looks_like_rule_id, update_allowlist,
+    verify_audit_chain, AllowKind, AllowMutation, PolicyConfig,
 };
 use hookwall::scan::scan_path;
 use hookwall::ui::{color_enabled, render_guard_alert, render_scan_report};
@@ -37,6 +38,7 @@ fn main() -> ExitCode {
         }
         "guard" => run_guard(&args[1..]),
         "scan" => run_scan(&args[1..]),
+        "allow" => run_allow(&args[1..]),
         "init" => run_init(&args[1..]),
         "uninstall" => run_uninstall(&args[1..]),
         "doctor" => run_doctor(&args[1..]),
@@ -655,6 +657,187 @@ fn measure_guard_subprocess_ms() -> Option<f64> {
     best_ms
 }
 
+fn run_allow(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        print_allow_usage();
+        return ExitCode::FAILURE;
+    }
+
+    let mut mutation = AllowMutation::Add;
+    let mut list_only = false;
+    let mut config_override: Option<PathBuf> = None;
+    let mut entries: Vec<(AllowKind, String)> = Vec::new();
+
+    let mut i = 0;
+    if matches!(args[0].as_str(), "remove" | "rm" | "del" | "delete") {
+        mutation = AllowMutation::Remove;
+        i = 1;
+    } else if matches!(args[0].as_str(), "list" | "ls") {
+        list_only = true;
+        i = 1;
+    }
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--path" | "-p" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --path requires a value");
+                    return ExitCode::FAILURE;
+                };
+                entries.push((AllowKind::Path, val.clone()));
+                i += 2;
+            }
+            "--domain" | "-d" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --domain requires a value");
+                    return ExitCode::FAILURE;
+                };
+                entries.push((AllowKind::Domain, val.clone()));
+                i += 2;
+            }
+            "--rule" | "-r" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --rule requires a value");
+                    return ExitCode::FAILURE;
+                };
+                entries.push((AllowKind::Rule, val.clone()));
+                i += 2;
+            }
+            "--package" | "--pkg" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --package requires a value");
+                    return ExitCode::FAILURE;
+                };
+                entries.push((AllowKind::Package, val.clone()));
+                i += 2;
+            }
+            "--config" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --config requires a path");
+                    return ExitCode::FAILURE;
+                };
+                config_override = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--list" => {
+                list_only = true;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                print_allow_usage();
+                return ExitCode::SUCCESS;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("[hookwall] unknown allow flag: {other}");
+                return ExitCode::FAILURE;
+            }
+            positional => {
+                if looks_like_rule_id(positional) {
+                    entries.push((AllowKind::Rule, positional.to_string()));
+                    i += 1;
+                } else {
+                    eprintln!(
+                        "[hookwall] ambiguous argument `{positional}` — specify --path, --domain, --rule, or --package"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+
+    let Some(cfg_path) = config_override.or_else(PolicyConfig::default_config_path) else {
+        eprintln!("[hookwall] unable to determine policy config path");
+        return ExitCode::FAILURE;
+    };
+
+    if list_only {
+        match PolicyConfig::load_from_path(&cfg_path) {
+            Ok(policy) => {
+                let state = if cfg_path.exists() {
+                    "loaded"
+                } else {
+                    "default (not created yet)"
+                };
+                println!("Policy   : {} ({state})", cfg_path.display());
+                println!("paths    : {:?}", policy.allowlist.paths);
+                println!("domains  : {:?}", policy.allowlist.domains);
+                println!("rules    : {:?}", policy.allowlist.rules);
+                println!("packages : {:?}", policy.allowlist.packages);
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("[hookwall] {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if entries.is_empty() {
+        print_allow_usage();
+        return ExitCode::FAILURE;
+    }
+
+    let mut had_error = false;
+    for (kind, value) in entries {
+        match update_allowlist(&cfg_path, kind, &value, mutation) {
+            Ok(outcome) => {
+                let bak_note = outcome
+                    .backup_path
+                    .as_ref()
+                    .map(|b| format!(" [backup: {}]", b.display()))
+                    .unwrap_or_default();
+                match (mutation, outcome.changed) {
+                    (AllowMutation::Add, true) => println!(
+                        "[hookwall] [ADDED  ] {} `{}` -> {}{bak_note}",
+                        kind.as_str(),
+                        outcome.normalized_value,
+                        outcome.config_path.display()
+                    ),
+                    (AllowMutation::Add, false) => println!(
+                        "[hookwall] [EXISTS ] {} `{}` is already allowlisted in {}",
+                        kind.as_str(),
+                        outcome.normalized_value,
+                        outcome.config_path.display()
+                    ),
+                    (AllowMutation::Remove, true) => println!(
+                        "[hookwall] [REMOVED] {} `{}` from {}{bak_note}",
+                        kind.as_str(),
+                        outcome.normalized_value,
+                        outcome.config_path.display()
+                    ),
+                    (AllowMutation::Remove, false) => println!(
+                        "[hookwall] [MISSING] {} `{}` not found in {}",
+                        kind.as_str(),
+                        outcome.normalized_value,
+                        outcome.config_path.display()
+                    ),
+                }
+            }
+            Err(err) => {
+                had_error = true;
+                eprintln!("[hookwall] [ERROR  ] {err}");
+            }
+        }
+    }
+
+    if had_error {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn print_allow_usage() {
+    print!(
+        "Usage:\n  \
+           hookwall allow --path <glob> | --domain <host> | --rule <RULE_ID> | --package <name> [--config <path>]\n  \
+           hookwall allow <RULE_ID> [--config <path>]\n  \
+           hookwall allow list [--config <path>]\n  \
+           hookwall allow remove --path <glob> | --domain <host> | --rule <RULE_ID> | --package <name> [--config <path>]\n\n\
+         Updates ~/.hookwall/config.toml [allowlist] losslessly with an automatic .bak backup.\n"
+    );
+}
+
 fn print_usage() {
     print!(
         "hookwall — Real-time <5ms Rust security firewall for AI coding agents\n\n\
@@ -663,6 +846,7 @@ fn print_usage() {
          Commands:\n  \
            init       Detect installed coding agents and attach lifecycle hooks (auto .bak backup)\n  \
            uninstall  Remove hookwall hooks while preserving existing user hooks\n  \
+           allow      Manage ~/.hookwall/config.toml allowlist (paths, domains, rules, packages)\n  \
            guard      Evaluate a hook JSON event from stdin (exit 0 allow / exit 2 block)\n  \
            scan       Scan a directory or file for hidden Unicode payloads and unsafe configs\n  \
            doctor     Verify hook installations, policy, SHA-256 audit chain, and hot-path latency\n  \
