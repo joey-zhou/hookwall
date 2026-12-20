@@ -79,6 +79,7 @@ One single static binary (`hookwall init`) auto-detects installed agents, create
 | **OpenClaw** | `before_tool_call` / `tool_result_persist` / `message_received` (`~/.openclaw/openclaw.json`) | Yes | Supported (v0.1) |
 | **Codex CLI** | `pre_exec` / `post_exec` approval wrapper (`~/.codex/hooks.json`) | Yes | Supported (v0.1) |
 | **Hermes Agent** | `pre_tool` / `post_tool` middleware (`~/.hermes/hooks.json`) | Yes | Supported (v0.1) |
+| **[`freehand-box`](https://github.com/joey-zhou/freehand-box)** | Native Fail-Closed pre-exec SPI (`--hook-preset hookwall`) | Built-in | Supported (v0.2) |
 
 ---
 
@@ -161,11 +162,12 @@ Start the included loopback sidecar (`examples/shield_sidecar.py`) or see [docs/
 
 ---
 
-## Ecosystem: Rust AI Agent Security Twins
+## Ecosystem: Rust AI Agent Security Suite
 
 | Project | Scope | Shared Philosophy |
 |---|---|---|
 | **[`hookwall`](https://github.com/joey-zhou/hookwall)** | **Desktop AI Coding Agents** (Shell, Files, Unicode `U+E0000`, Slopsquatting, ChainDrop) | `<5MB` `#![forbid(unsafe_code)]` Rust binary + `127.0.0.1:18090` ONNX sidecar contract |
+| **[`freehand-box`](https://github.com/joey-zhou/freehand-box)** | **Sandboxed FreeHand Runtime** (Native Windows ConPTY, workspace jail, Job Object / Landlock, `--max-cost` hard breaker, JSONL replay) | `<2MB` `#![forbid(unsafe_code)]` Rust binary + one-flag `--hook-preset hookwall` & `shield-onnx-bi` SPI |
 | **[`scrcpy-shield`](https://github.com/joey-zhou/scrcpy-shield)** | **Mobile Android AI Agents** (`scrcpy` 60fps WebCodecs HUD, MCP UI Tree, Protected App Vault, Red-Crosshair Gate) | `<2MB` `#![forbid(unsafe_code)]` Rust binary + shared `joey-zhou/shield-onnx-bi` loopback contract |
 
 ---

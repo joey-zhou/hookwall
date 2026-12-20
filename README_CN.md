@@ -79,6 +79,7 @@ hookwall scan examples/demo-poisoned-repo
 | **OpenClaw** | `before_tool_call` / `tool_result_persist` / `message_received`（`~/.openclaw/openclaw.json`） | 支持 | 已支持（v0.1） |
 | **Codex CLI** | `pre_exec` / `post_exec` 命令审批拦截层（`~/.codex/hooks.json`） | 支持 | 已支持（v0.1） |
 | **Hermes Agent** | `pre_tool` / `post_tool` 生命周期中间件（`~/.hermes/hooks.json`） | 支持 | 已支持（v0.1） |
+| **[`freehand-box`](https://github.com/joey-zhou/freehand-box)** | 原生 Fail-Closed Pre-Exec 钩子预设（`--hook-preset hookwall`） | 内置 | 已支持（v0.2） |
 
 ---
 
@@ -161,11 +162,12 @@ threshold = 0.85
 
 ---
 
-## Rust AI Agent 安全双子星生态
+## Rust AI Agent 安全生态
 
 | 项目 | 防护战场 | 共同架构基因 |
 |---|---|---|
 | **[`hookwall`](https://github.com/joey-zhou/hookwall)** | **PC 端 AI 编程代理防火墙**（Shell 管道、密钥外泄、隐形 `U+E0000` 注入、幻觉包、ChainDrop） | `<5MB` 纯安全 Rust 单二进制 + `127.0.0.1:18090` ONNX 侧车协议 |
+| **[`freehand-box`](https://github.com/joey-zhou/freehand-box)** | **FreeHand 安全沙盒运行时**（原生 Windows ConPTY、工作区白名单、Job Object / Landlock、`--max-cost` 硬熔断、JSONL 复盘） | `<2MB` 纯安全 Rust 单二进制 + 一行 `--hook-preset hookwall` / `shield-onnx-bi` 联动 |
 | **[`scrcpy-shield`](https://github.com/joey-zhou/scrcpy-shield)** | **Android 端 AI 控屏防火墙**（`scrcpy` 60fps WebCodecs HUD、MCP 压缩无障碍树、黑屏保险箱、红十字审批） | `<2MB` 纯安全 Rust 单二进制 + 共享 `joey-zhou/shield-onnx-bi` 环回协议 |
 
 ---
