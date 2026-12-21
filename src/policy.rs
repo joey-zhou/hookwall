@@ -434,6 +434,50 @@ pub fn verify_audit_chain(path: &Path) -> Result<AuditVerifyResult, String> {
     })
 }
 
+/// Read all parsed `AuditRecord` entries from `~/.hookwall/audit.jsonl` (returns empty vec if absent).
+pub fn read_audit_records(path: &Path) -> Result<Vec<AuditRecord>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let file = File::open(path)
+        .map_err(|e| format!("failed to open audit log {}: {e}", path.display()))?;
+    let reader = BufReader::new(file);
+    let mut records = Vec::new();
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line = line_res.map_err(|e| format!("failed reading audit line {}: {e}", idx + 1))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rec: AuditRecord = serde_json::from_str(trimmed)
+            .map_err(|e| format!("corrupted audit JSON at line {}: {e}", idx + 1))?;
+        records.push(rec);
+    }
+    Ok(records)
+}
+
+/// Format Unix epoch seconds into compact UTC timestamp (`YYYY-MM-DD HH:MM:SSZ`) without `chrono`.
+pub fn format_unix_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (inverse of days_from_civil).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02}Z")
+}
+
 /// Category of an allowlist entry managed by `hookwall allow`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AllowKind {
@@ -491,6 +535,7 @@ pub fn looks_like_rule_id(raw: &str) -> bool {
         "PKG_",
         "SEMANTIC_",
         "REPO_",
+        "MCP_",
     ];
     PREFIXES.iter().any(|p| upper.starts_with(p))
 }

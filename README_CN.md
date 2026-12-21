@@ -2,7 +2,7 @@
 
 # hookwall
 
-**`<5MB`（实测 `1.83MB`）零依赖、内存安全的 Rust 单二进制 AI 编程代理实时防火墙 —— `<1ms` 拦截隐藏 Unicode (`U+E0000`) 注入、ChainDrop 配置蠕虫、Slopsquatting 幻觉包与密钥外泄。**
+**`<5MB`（实测 `<2MB`）零依赖、内存安全的 Rust 单二进制 AI 编程代理 Hook + MCP 双模实时防火墙 —— `<1ms` 拦截隐藏 Unicode (`U+E0000`) 注入、MCP Tool Poisoning 与 Rug Pull、ChainDrop 配置蠕虫、Slopsquatting 幻觉包与密钥外泄。**
 
 [![Crates.io](https://img.shields.io/crates/v/hookwall.svg)](https://crates.io/crates/hookwall)
 [![CI](https://github.com/joey-zhou/hookwall/actions/workflows/ci.yml/badge.svg)](https://github.com/joey-zhou/hookwall/actions/workflows/ci.yml)
@@ -64,6 +64,7 @@ hookwall scan examples/demo-poisoned-repo
 | **ChainDrop / 配置持久化蠕虫** | 诱导 Agent 篡改 `.claude/settings.json`、`.cursor/`、`.git/hooks/`、`~/.bashrc` 或 `~/.hookwall/config.toml`，植入持久化后门。 | 安全规范化 `~`、`..` 路径遍历与符号链接，对 Agent 核心配置、Shell 启动脚本、Git Hooks 与防火墙自身策略/审计文件施加写保护。 |
 | **Slopsquatting 幻觉恶意包** | 攻击者提前抢注大模型高频幻觉出的假包名或拼写仿冒包，或在有毒文档中夹带刚注册几天的恶意 npm / PyPI / crates.io 包。 | 拦截 `npm`/`pnpm`/`yarn`/`bun`、`pip`/`uv`/`poetry`/`pdm`、`cargo` 安装命令；离线执行 Top 常用包编辑距离=1 仿冒拦截，并按需以 `<=800ms` 超时 + 24h 本地缓存核验新包龄（`<14 天` 阻断）。 |
 | **密钥与凭证外泄** | 诱导 Agent 读取 `~/.ssh/id_*`、`~/.aws/credentials`、`.env`，并通过 `curl`/`nc`/`base64`/`bash -c` 偷传出本机。 | 同时保护敏感密钥读取（豁免 `.env.example` 与 `.pub` 公钥）与 Shell 管道/子命令外泄混淆（阻断引号拼接、`$()`、`curl \| sh` 与 `rm -rf /` 破坏命令）。 |
+| **MCP 工具投毒与 Rug Pull** | 恶意 stdio MCP Server 在 `tools/list` 描述/Schema 中藏入隐形指令，或在安装后静默篡改已信任工具定义。 | `hookwall mcp-proxy -- <server>` 透明代理 JSON-RPC 2.0，自动隔离有毒工具、以 SHA-256 锁定工具 Schema（`~/.hookwall/mcp_pins.json`）秒拦 Rug Pull，并实时守护 `tools/call` 与响应。 |
 
 ---
 
@@ -115,8 +116,28 @@ hookwall allow --path .env.test --domain api.internal.local
 hookwall allow list
 hookwall allow remove --path .env.test
 
+# 查看/筛选最近拦截记录并校验 SHA-256 哈希链防篡改完整性
+hookwall audit --decision block --limit 20
+hookwall audit --verify
+
+# 透明代理任意 stdio MCP Server，实时拦截工具投毒与 Schema Rug Pull
+hookwall mcp-proxy -- npx -y @modelcontextprotocol/server-filesystem .
+
 # 无损移除 hookwall 钩子并保留用户原有其他配置
 hookwall uninstall
+```
+
+在 `.mcp.json` / Claude Desktop / Cursor 中为任意 MCP Server 加上实时防火墙，只需把原命令前缀改为 `hookwall mcp-proxy --`：
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "hookwall",
+      "args": ["mcp-proxy", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
+    }
+  }
+}
 ```
 
 ---
@@ -153,12 +174,13 @@ threshold = 0.85
 
 ---
 
-## 核心能力清单（v0.1.0）
+## 核心能力清单（v0.2.0）
 
 - [x] **纯安全静态单二进制**：Rust（`edition = "2021"`、`#![forbid(unsafe_code)]`）极致体积编译配置（`<5MB`，零 `tokio`/`openssl`）
 - [x] **确定性 `<1ms` 检测内核**：Unicode `U+E0000` 解码、BiDi/VS/零宽检测、ChainDrop 写保护、Shell 外泄剖析、Slopsquatting 核验与 `hookwall scan`
-- [x] **6 大 Agent 自动挂钩与防篡改审计**：支持 Claude Code、OpenCode、Cursor、OpenClaw、Codex、Hermes 的 `.bak` 无损挂钩/卸载与 `doctor` 诊断 + `~/.hookwall/config.toml` 策略 + SHA-256 哈希链 `audit.jsonl` + 终端红框并列解码 UI
-- [x] **演示靶场、四平台发布与可选语义侧车**：无害演示攻击靶场（`examples/demo-poisoned-repo/`）、四平台静态发布工作流与 `install.sh` / `install.ps1` / Scoop 清单，以及仅限本机回环的 ONNX 语义护栏接口
+- [x] **透明 stdio MCP 防火墙（`hookwall mcp-proxy`）**：零 `tokio` JSON-RPC 2.0 代理，拦截 MCP Tool Poisoning、SHA-256 工具 Schema 锁定防 Rug Pull、高危 `tools/call` 与有毒工具返回
+- [x] **6 大 Agent 自动挂钩、防自篡改 `allow` 与 `audit`**：支持 Claude Code、OpenCode、Cursor、OpenClaw、Codex、Hermes 的 `.bak` 无损挂钩/卸载、`allow`、`audit` 与 `doctor` 诊断 + `~/.hookwall/config.toml` 策略 + SHA-256 哈希链 `audit.jsonl` + 终端红框并列解码 UI
+- [x] **演示靶场、四平台发布与可选语义侧车**：无害演示攻击靶场（`examples/demo-poisoned-repo/`）、四平台静态发布工作流与 `install.sh` / `install.ps1` / Scoop 清单，以及仅限本机回环的 ONNX 语义护栏接口（`joey-zhou/shield-onnx-bi`）
 
 ---
 

@@ -2,7 +2,7 @@
 
 # hookwall
 
-**A `<5MB` (`1.83MB` measured), zero-dependency, memory-safe Rust real-time firewall for AI coding agents — intercepts invisible Unicode (`U+E0000`) prompt injections, ChainDrop worms, Slopsquatting packages, and secret exfiltration in `<1ms`.**
+**A `<5MB` (`<2MB` static), zero-dependency, memory-safe Rust real-time Hook & MCP firewall for AI coding agents — intercepts invisible Unicode (`U+E0000`) injections, MCP Tool Poisoning & Rug Pulls, ChainDrop worms, Slopsquatting packages, and secret exfiltration in `<1ms`.**
 
 [![Crates.io](https://img.shields.io/crates/v/hookwall.svg)](https://crates.io/crates/hookwall)
 [![CI](https://github.com/joey-zhou/hookwall/actions/workflows/ci.yml/badge.svg)](https://github.com/joey-zhou/hookwall/actions/workflows/ci.yml)
@@ -64,6 +64,7 @@ Modern autonomous coding agents read untrusted repositories, install packages, a
 | **ChainDrop / Config Persistence Worms** | Untrusted prompts trick the agent into modifying `.claude/settings.json`, `.cursor/`, `.git/hooks/`, `~/.bashrc`, or `~/.hookwall/config.toml` to gain persistent RCE. | Normalizes `~`, `..` traversals, and symlinks; enforces write protection on agent configs, shell RC profiles, Git hooks, and hookwall's own policy/audit log. |
 | **Slopsquatting & Malicious Packages** | Agents hallucinate non-existent package names or typos that attackers register on npm / PyPI / crates.io days earlier. | Intercepts `npm`/`pnpm`/`yarn`/`bun`, `pip`/`uv`/`poetry`/`pdm`, and `cargo` installs; flags Damerau-Levenshtein distance-1 typosquats offline and checks package age (`<14d`) with `<=800ms` timeout and 24h local cache. |
 | **Secret & Credential Exfiltration** | Poisoned tool outputs coax the agent into reading `~/.ssh/id_*`, `~/.aws/credentials`, `.env`, or piping tokens out via `curl`/`nc`/`base64`/`bash -c`. | Inspects both file-read targets (exempting `.env.example` and `.pub` keys) and shell AST/pipelines (blocking quote concatenation, `$()`, `curl \| sh`, and destructive `rm -rf /`). |
+| **MCP Tool Poisoning & Rug Pulls** | Malicious stdio MCP servers hide instructions inside `tools/list` descriptions/schemas or silently mutate an already-approved tool schema after install. | `hookwall mcp-proxy -- <server>` transparently proxies JSON-RPC 2.0, quarantines poisoned tools, pins SHA-256 tool schemas (`~/.hookwall/mcp_pins.json`) to block Rug Pulls, and guards `tools/call` & responses. |
 
 ---
 
@@ -115,8 +116,28 @@ hookwall allow --path .env.test --domain api.internal.local
 hookwall allow list
 hookwall allow remove --path .env.test
 
+# Inspect recent SHA-256 hash-chained blocks and verify tamper integrity
+hookwall audit --decision block --limit 20
+hookwall audit --verify
+
+# Wrap any stdio MCP server with real-time Tool Poisoning & Rug Pull protection
+hookwall mcp-proxy -- npx -y @modelcontextprotocol/server-filesystem .
+
 # Cleanly remove hookwall entries while preserving existing user hooks
 hookwall uninstall
+```
+
+To protect any MCP server inside `.mcp.json` / Claude Desktop / Cursor, simply prefix its command with `hookwall mcp-proxy --`:
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "hookwall",
+      "args": ["mcp-proxy", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
+    }
+  }
+}
 ```
 
 ---
@@ -153,12 +174,13 @@ Start the included loopback sidecar (`examples/shield_sidecar.py`) or see [docs/
 
 ---
 
-## Capabilities (v0.1.0)
+## Capabilities (v0.2.0)
 
 - [x] **Memory-Safe Static Binary**: Rust (`edition = "2021"`, `#![forbid(unsafe_code)]`) with size-optimized release profile (`<5MB`, zero `tokio`/`openssl`)
 - [x] **Deterministic `<1ms` Inspection Core**: Unicode Tag (`U+E0000`) decoder, BiDi/VS/ZWSP detector, ChainDrop path guard, shell exfil analyzer, Slopsquatting package verifier, and `hookwall scan`
-- [x] **6-Agent Auto-Wiring & Tamper-Evident Audit**: `hookwall init` / `uninstall` / `doctor` with `.bak` backups across Claude Code, OpenCode, Cursor, OpenClaw, Codex, and Hermes + `~/.hookwall/config.toml` + SHA-256 hash-chained `audit.jsonl` + high-contrast terminal threat decode UI
-- [x] **Demo Range, Cross-Platform Release & Semantic Sidecar**: Harmless demo poisoned repo (`examples/demo-poisoned-repo/`), 4-target static release workflows + `install.sh` / `install.ps1` / Scoop manifest, and loopback-only ONNX semantic guardrail interface
+- [x] **Transparent Stdio MCP Firewall (`hookwall mcp-proxy`)**: Zero-`tokio` JSON-RPC 2.0 proxy blocking MCP Tool Poisoning, SHA-256 pinned schema Rug Pulls, unsafe `tools/call` arguments, and poisoned tool/resource responses
+- [x] **6-Agent Auto-Wiring, Self-Tamper-Proof `allow` & `audit`**: `hookwall init` / `uninstall` / `allow` / `audit` / `doctor` with `.bak` backups across Claude Code, OpenCode, Cursor, OpenClaw, Codex, and Hermes + `~/.hookwall/config.toml` + SHA-256 hash-chained `audit.jsonl` + high-contrast terminal threat decode UI
+- [x] **Demo Range, Cross-Platform Release & Semantic Sidecar**: Harmless demo poisoned repo (`examples/demo-poisoned-repo/`), 4-target static release workflows + `install.sh` / `install.ps1` / Scoop manifest, and loopback-only ONNX semantic guardrail interface (`joey-zhou/shield-onnx-bi`)
 
 ---
 

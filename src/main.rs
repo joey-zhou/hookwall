@@ -11,9 +11,11 @@ use hookwall::adapter::{adapter_for, all_adapters, AgentAdapter};
 use hookwall::event::{Decision, HookEvent, Phase, SourceAgent};
 use hookwall::inspect::pathguard::detect_home_dir;
 use hookwall::inspect::{inspect_event_with_policy, InspectOptions};
+use hookwall::mcp::{run_stdio_proxy, McpProxyConfig};
 use hookwall::policy::{
-    append_audit_record, default_config_toml, looks_like_rule_id, update_allowlist,
-    verify_audit_chain, AllowKind, AllowMutation, PolicyConfig,
+    append_audit_record, default_config_toml, format_unix_utc, looks_like_rule_id,
+    read_audit_records, update_allowlist, verify_audit_chain, AllowKind, AllowMutation,
+    PolicyConfig,
 };
 use hookwall::scan::scan_path;
 use hookwall::ui::{color_enabled, render_guard_alert, render_scan_report};
@@ -39,6 +41,8 @@ fn main() -> ExitCode {
         "guard" => run_guard(&args[1..]),
         "scan" => run_scan(&args[1..]),
         "allow" => run_allow(&args[1..]),
+        "audit" => run_audit(&args[1..]),
+        "mcp-proxy" => run_mcp_proxy(&args[1..]),
         "init" => run_init(&args[1..]),
         "uninstall" => run_uninstall(&args[1..]),
         "doctor" => run_doctor(&args[1..]),
@@ -838,6 +842,356 @@ fn print_allow_usage() {
     );
 }
 
+fn run_audit(args: &[String]) -> ExitCode {
+    let mut limit: usize = 20;
+    let mut decision_filter: Option<Decision> = None;
+    let mut agent_filter: Option<SourceAgent> = None;
+    let mut rule_filter: Option<String> = None;
+    let mut verify_only = false;
+    let mut json_output = false;
+    let mut audit_override: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--limit" | "-n" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --limit requires a positive integer");
+                    return ExitCode::FAILURE;
+                };
+                match val.parse::<usize>() {
+                    Ok(n) if n > 0 => limit = n,
+                    _ => {
+                        eprintln!("[hookwall] invalid --limit value: {val}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            "--decision" | "-d" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --decision requires allow|warn|block");
+                    return ExitCode::FAILURE;
+                };
+                decision_filter = match val.to_ascii_lowercase().as_str() {
+                    "allow" => Some(Decision::Allow),
+                    "warn" => Some(Decision::Warn),
+                    "block" => Some(Decision::Block),
+                    _ => {
+                        eprintln!("[hookwall] invalid --decision `{val}` (expected allow, warn, or block)");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                i += 2;
+            }
+            "--agent" | "-a" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --agent requires a value");
+                    return ExitCode::FAILURE;
+                };
+                agent_filter = Some(SourceAgent::from_cli(val));
+                i += 2;
+            }
+            "--rule" | "-r" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --rule requires a rule ID");
+                    return ExitCode::FAILURE;
+                };
+                rule_filter = Some(val.to_ascii_uppercase());
+                i += 2;
+            }
+            "--audit-log" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --audit-log requires a path");
+                    return ExitCode::FAILURE;
+                };
+                audit_override = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--verify" => {
+                verify_only = true;
+                i += 1;
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: hookwall audit [--limit <N>] [--decision <block|warn|allow>] [--agent <name>] [--rule <RULE_ID>] [--verify] [--json] [--audit-log <path>]\n\
+                     Inspects recent SHA-256 hash-chained audit events and verifies chain tamper integrity."
+                );
+                return ExitCode::SUCCESS;
+            }
+            unknown => {
+                eprintln!("[hookwall] unknown audit flag: {unknown}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let Some(audit_path) = audit_override.or_else(PolicyConfig::default_audit_path) else {
+        eprintln!("[hookwall] unable to determine audit log path");
+        return ExitCode::FAILURE;
+    };
+
+    let verify = match verify_audit_chain(&audit_path) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("[hookwall] {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if verify_only {
+        if json_output {
+            let out = serde_json::json!({
+                "path": audit_path.display().to_string(),
+                "valid": verify.valid,
+                "total_records": verify.total_records,
+                "broken_at_seq": verify.broken_at_seq,
+                "detail": verify.detail,
+            });
+            if let Ok(s) = serde_json::to_string_pretty(&out) {
+                println!("{s}");
+            }
+        } else {
+            println!(
+                "[hookwall] Audit Chain ({}): {} — {}",
+                audit_path.display(),
+                if verify.valid { "OK" } else { "TAMPERED" },
+                verify.detail
+            );
+        }
+        return if verify.valid {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(2)
+        };
+    }
+
+    let all_records = match read_audit_records(&audit_path) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("[hookwall] {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let filtered: Vec<_> = all_records
+        .into_iter()
+        .filter(|rec| decision_filter.is_none_or(|d| rec.decision == d))
+        .filter(|rec| agent_filter.is_none_or(|a| rec.agent == a))
+        .filter(|rec| {
+            rule_filter
+                .as_deref()
+                .is_none_or(|rf| rec.rule_ids.iter().any(|id| id.eq_ignore_ascii_case(rf)))
+        })
+        .collect();
+
+    let start = filtered.len().saturating_sub(limit);
+    let shown = &filtered[start..];
+
+    if json_output {
+        let out = serde_json::json!({
+            "path": audit_path.display().to_string(),
+            "chain_valid": verify.valid,
+            "chain_detail": verify.detail,
+            "total_matched": filtered.len(),
+            "records": shown,
+        });
+        if let Ok(s) = serde_json::to_string_pretty(&out) {
+            println!("{s}");
+        }
+    } else {
+        println!(
+            "Audit Log : {} ({} — {})",
+            audit_path.display(),
+            if verify.valid { "OK" } else { "TAMPERED" },
+            verify.detail
+        );
+        if shown.is_empty() {
+            println!("No matching audit records.");
+        } else {
+            println!(
+                "Showing latest {} of {} matching record(s):",
+                shown.len(),
+                filtered.len()
+            );
+            println!(
+                "--------------------------------------------------------------------------------"
+            );
+            for rec in shown {
+                let dec = match rec.decision {
+                    Decision::Block => "BLOCK",
+                    Decision::Warn => "WARN ",
+                    Decision::Allow => "ALLOW",
+                };
+                let rules = if rec.rule_ids.is_empty() {
+                    "-".to_string()
+                } else {
+                    rec.rule_ids.join(",")
+                };
+                println!(
+                    "#{:<4} {} | {dec} | {:<11} | {:>6.2}ms | {:<24} | {}",
+                    rec.seq,
+                    format_unix_utc(rec.timestamp_unix),
+                    rec.agent.as_str(),
+                    rec.elapsed_us as f64 / 1000.0,
+                    rules,
+                    rec.target_summary
+                );
+            }
+        }
+    }
+
+    if verify.valid {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    }
+}
+
+fn run_mcp_proxy(args: &[String]) -> ExitCode {
+    let mut server_id: Option<String> = None;
+    let mut strict = false;
+    let mut enable_pins = true;
+    let mut reset_pins = false;
+    let mut offline = false;
+    let mut no_audit = false;
+    let mut config_path: Option<PathBuf> = None;
+    let mut audit_path: Option<PathBuf> = None;
+    let mut pin_store_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    let mut child_start: Option<usize> = None;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                child_start = Some(i + 1);
+                break;
+            }
+            "--name" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --name requires a server identifier");
+                    return ExitCode::FAILURE;
+                };
+                server_id = Some(val.clone());
+                i += 2;
+            }
+            "--strict" => {
+                strict = true;
+                i += 1;
+            }
+            "--no-pin" => {
+                enable_pins = false;
+                i += 1;
+            }
+            "--reset-pins" => {
+                reset_pins = true;
+                i += 1;
+            }
+            "--offline" => {
+                offline = true;
+                i += 1;
+            }
+            "--no-audit" => {
+                no_audit = true;
+                i += 1;
+            }
+            "--config" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --config requires a path");
+                    return ExitCode::FAILURE;
+                };
+                config_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--audit-log" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --audit-log requires a path");
+                    return ExitCode::FAILURE;
+                };
+                audit_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--pin-store" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --pin-store requires a path");
+                    return ExitCode::FAILURE;
+                };
+                pin_store_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: hookwall mcp-proxy [--name <id>] [--strict] [--no-pin] [--reset-pins] [--offline] [--config <path>] -- <server-cmd> [args...]\n\
+                     Transparently proxies a stdio MCP server over JSON-RPC 2.0, blocking MCP Tool Poisoning, Rug Pull schema mutations, unsafe tool calls, and hidden Unicode responses."
+                );
+                return ExitCode::SUCCESS;
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!(
+                    "[hookwall] unknown mcp-proxy flag: {flag} (place server command after `--`)"
+                );
+                return ExitCode::FAILURE;
+            }
+            _ => {
+                child_start = Some(i);
+                break;
+            }
+        }
+    }
+
+    let Some(start) = child_start else {
+        eprintln!("[hookwall] mcp-proxy requires a server command, e.g. `hookwall mcp-proxy -- npx -y @modelcontextprotocol/server-filesystem .`");
+        return ExitCode::FAILURE;
+    };
+    let Some((server_cmd, server_args)) = args[start..].split_first() else {
+        eprintln!("[hookwall] missing server command after `--`");
+        return ExitCode::FAILURE;
+    };
+
+    let policy = match config_path.as_deref() {
+        Some(path) => PolicyConfig::load_from_path(path),
+        None => PolicyConfig::load_default(),
+    }
+    .unwrap_or_default();
+
+    let resolved_id = server_id.unwrap_or_else(|| {
+        let mut parts = vec![server_cmd.clone()];
+        parts.extend(server_args.iter().take(2).cloned());
+        parts.join(" ")
+    });
+
+    let cfg = McpProxyConfig {
+        server_id: resolved_id,
+        strict,
+        enable_pins,
+        reset_pins,
+        offline,
+        pin_store_path: if enable_pins {
+            pin_store_path.or_else(McpProxyConfig::default_pin_store_path)
+        } else {
+            None
+        },
+        audit_path: if no_audit {
+            None
+        } else {
+            audit_path.or_else(PolicyConfig::default_audit_path)
+        },
+        policy,
+    };
+
+    match run_stdio_proxy(server_cmd, server_args, cfg) {
+        Ok(code) => ExitCode::from((code & 0xFF) as u8),
+        Err(err) => {
+            eprintln!("[hookwall] {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn print_usage() {
     print!(
         "hookwall — Real-time <5ms Rust security firewall for AI coding agents\n\n\
@@ -847,6 +1201,8 @@ fn print_usage() {
            init       Detect installed coding agents and attach lifecycle hooks (auto .bak backup)\n  \
            uninstall  Remove hookwall hooks while preserving existing user hooks\n  \
            allow      Manage ~/.hookwall/config.toml allowlist (paths, domains, rules, packages)\n  \
+           audit      Inspect recent SHA-256 hash-chained audit logs and verify chain integrity\n  \
+           mcp-proxy  Transparent stdio MCP firewall proxy (Tool Poisoning & Rug Pull guard)\n  \
            guard      Evaluate a hook JSON event from stdin (exit 0 allow / exit 2 block)\n  \
            scan       Scan a directory or file for hidden Unicode payloads and unsafe configs\n  \
            doctor     Verify hook installations, policy, SHA-256 audit chain, and hot-path latency\n  \

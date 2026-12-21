@@ -311,6 +311,8 @@ fn headline_for_rule(rule_id: &str) -> &'static str {
         "UNICODE_INVISIBLE_STEG" => "Zero-Width Invisible Steganography",
         "CHAINDROP_CONFIG_WRITE" => "ChainDrop Persistence Write Blocked",
         "CHAINDROP_FIREWALL_TAMPER" => "Firewall Policy Tampering Blocked",
+        "MCP_TOOL_POISONING" => "MCP Tool Poisoning Blocked",
+        "MCP_TOOL_RUG_PULL" => "MCP Tool Rug Pull Blocked (Schema Mutated)",
         "SECRET_FILE_READ" | "SECRET_FILE_WRITE" => "Sensitive Credential File Protected",
         "SHELL_SECRET_EXFIL" => "Outbound Credential Exfiltration Blocked",
         "SHELL_PIPE_TO_EXEC" => "Remote Pipe-to-Shell Execution Blocked",

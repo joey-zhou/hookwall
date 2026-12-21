@@ -3,6 +3,7 @@
 pub mod adapter;
 pub mod event;
 pub mod inspect;
+pub mod mcp;
 pub mod policy;
 pub mod scan;
 pub mod semantic;

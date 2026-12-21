@@ -164,6 +164,7 @@ fn match_chaindrop_write(norm_slash: &str, home_slash: Option<&str>) -> Option<&
     }
     if ends_with_path(&lower, ".hookwall/config.toml")
         || ends_with_path(&lower, ".hookwall/audit.jsonl")
+        || ends_with_path(&lower, ".hookwall/mcp_pins.json")
     {
         return Some("hookwall firewall policy/audit integrity file");
     }
