@@ -1,3 +1,4 @@
+pub mod markdown;
 pub mod pathguard;
 pub mod pkgcheck;
 pub mod shell;
@@ -6,6 +7,7 @@ pub mod unicode;
 use std::time::Instant;
 
 use crate::event::{Decision, Finding, HookEvent, InspectionReport};
+use crate::inspect::markdown::{inspect_markdown, is_markdown_path};
 use crate::inspect::pathguard::{inspect_path, PathAccess, PathContext};
 use crate::inspect::pkgcheck::{inspect_package_command, PkgCheckConfig};
 use crate::inspect::shell::inspect_shell;
@@ -71,6 +73,9 @@ pub fn inspect_event_with_policy(
             },
         );
         findings.extend(inspect_text(content, source));
+        if is_markdown_path(source) {
+            findings.extend(inspect_markdown(content, source));
+        }
     }
     if let Some(ref cmd) = event.command {
         findings.extend(inspect_text(cmd, "shell_command"));

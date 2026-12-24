@@ -1,0 +1,136 @@
+name: hookwall Security Scan
+description: Fast (<2MB static Rust) scanner for hidden Unicode (U+E0000) prompt injections, Markdown comment/image exfiltration, and unsafe AI agent/Git configs in PRs and repositories.
+author: JoeyZhou
+
+branding:
+  icon: shield
+  color: red
+
+inputs:
+  path:
+    description: File or directory path to scan.
+    required: false
+    default: "."
+  format:
+    description: Output format (`github`, `sarif`, `json`, or `text`).
+    required: false
+    default: "github"
+  sarif-file:
+    description: Output file path written when `format` is `sarif`.
+    required: false
+    default: "hookwall.sarif"
+  version:
+    description: hookwall release tag to download (e.g. `latest` or `v0.3.0`).
+    required: false
+    default: "latest"
+  fail-on-findings:
+    description: Fail the step with exit code 2 when threats are detected (`true` or `false`).
+    required: false
+    default: "true"
+
+outputs:
+  exit-code:
+    description: Exit code returned by `hookwall scan` (0 clean, 2 findings detected).
+    value: ${{ steps.scan.outputs.exit-code }}
+  sarif-file:
+    description: Path to generated SARIF report when `format` is `sarif`.
+    value: ${{ steps.scan.outputs.sarif-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install hookwall static binary
+      shell: bash
+      env:
+        HOOKWALL_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        REPO="joey-zhou/hookwall"
+        INSTALL_DIR="${RUNNER_TEMP}/hookwall-bin"
+        mkdir -p "${INSTALL_DIR}"
+
+        case "${RUNNER_OS:-$(uname -s)}" in
+          Linux)
+            TARGET="x86_64-unknown-linux-musl"
+            ARCHIVE="hookwall-${TARGET}.tar.gz"
+            BIN_NAME="hookwall"
+            ;;
+          macOS|Darwin)
+            if [ "${RUNNER_ARCH:-$(uname -m)}" = "ARM64" ] || [ "$(uname -m)" = "arm64" ]; then
+              TARGET="aarch64-apple-darwin"
+            else
+              TARGET="x86_64-apple-darwin"
+            fi
+            ARCHIVE="hookwall-${TARGET}.tar.gz"
+            BIN_NAME="hookwall"
+            ;;
+          Windows|MINGW*|MSYS*)
+            TARGET="x86_64-pc-windows-msvc"
+            ARCHIVE="hookwall-${TARGET}.zip"
+            BIN_NAME="hookwall.exe"
+            ;;
+          *)
+            echo "::error::Unsupported runner OS: ${RUNNER_OS:-unknown}"
+            exit 1
+            ;;
+        esac
+
+        if [ "${HOOKWALL_VERSION}" = "latest" ]; then
+          BASE_URL="https://github.com/${REPO}/releases/latest/download"
+        else
+          BASE_URL="https://github.com/${REPO}/releases/download/${HOOKWALL_VERSION}"
+        fi
+
+        TMP_DIR="$(mktemp -d)"
+        trap 'rm -rf "${TMP_DIR}"' EXIT
+
+        curl -fsSL --connect-timeout 10 --max-time 60 "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+        curl -fsSL --connect-timeout 10 --max-time 30 "${BASE_URL}/checksums.txt" -o "${TMP_DIR}/checksums.txt"
+        EXPECTED="$(grep " ${ARCHIVE}$" "${TMP_DIR}/checksums.txt" | awk '{print $1}')"
+        if [ -z "${EXPECTED}" ]; then
+          echo "::error::Missing checksum entry for ${ARCHIVE}"
+          exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL="$(sha256sum "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
+        else
+          ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
+        fi
+        if [ "${ACTUAL}" != "${EXPECTED}" ]; then
+          echo "::error::SHA-256 checksum mismatch for ${ARCHIVE}"
+          exit 1
+        fi
+
+        if [ "${ARCHIVE##*.}" = "zip" ]; then
+          unzip -q -o "${TMP_DIR}/${ARCHIVE}" -d "${INSTALL_DIR}"
+        else
+          tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${INSTALL_DIR}"
+          chmod +x "${INSTALL_DIR}/${BIN_NAME}"
+        fi
+        echo "HOOKWALL_BIN=${INSTALL_DIR}/${BIN_NAME}" >> "${GITHUB_ENV}"
+
+    - name: Run hookwall scan
+      id: scan
+      shell: bash
+      env:
+        SCAN_PATH: ${{ inputs.path }}
+        SCAN_FORMAT: ${{ inputs.format }}
+        SARIF_FILE: ${{ inputs.sarif-file }}
+        FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+      run: |
+        set -uo pipefail
+        STATUS=0
+        if [ "${SCAN_FORMAT}" = "sarif" ] && [ -n "${SARIF_FILE}" ]; then
+          "${HOOKWALL_BIN}" scan "${SCAN_PATH}" --format sarif > "${SARIF_FILE}" || STATUS=$?
+          echo "sarif-file=${SARIF_FILE}" >> "${GITHUB_OUTPUT}"
+        else
+          "${HOOKWALL_BIN}" scan "${SCAN_PATH}" --format "${SCAN_FORMAT}" || STATUS=$?
+        fi
+        echo "exit-code=${STATUS}" >> "${GITHUB_OUTPUT}"
+
+        if [ "${STATUS}" -eq 1 ]; then
+          exit 1
+        fi
+        if [ "${STATUS}" -ne 0 ] && [ "${FAIL_ON_FINDINGS}" != "false" ]; then
+          exit "${STATUS}"
+        fi

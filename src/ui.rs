@@ -249,7 +249,7 @@ fn suggested_allow_command(event: &HookEvent, finding: Option<&Finding>) -> Stri
             }
             format!("hookwall allow --rule {}", f.rule_id)
         }
-        "SHELL_SECRET_EXFIL" => {
+        "SHELL_SECRET_EXFIL" | "SHELL_GIT_EXFIL" => {
             if let Some(host) = event
                 .command
                 .as_deref()
@@ -309,12 +309,15 @@ fn headline_for_rule(rule_id: &str) -> &'static str {
         "UNICODE_BIDI_OVERRIDE" => "BiDi Override Spoofing (Trojan Source)",
         "UNICODE_VS_SMUGGLING" => "Variation Selector Payload Smuggling",
         "UNICODE_INVISIBLE_STEG" => "Zero-Width Invisible Steganography",
+        "MD_HIDDEN_COMMENT_INJECTION" => "Hidden Markdown Comment Injection",
+        "MD_IMAGE_EXFIL" => "Markdown Image/Link Exfiltration Sink",
         "CHAINDROP_CONFIG_WRITE" => "ChainDrop Persistence Write Blocked",
         "CHAINDROP_FIREWALL_TAMPER" => "Firewall Policy Tampering Blocked",
         "MCP_TOOL_POISONING" => "MCP Tool Poisoning Blocked",
         "MCP_TOOL_RUG_PULL" => "MCP Tool Rug Pull Blocked (Schema Mutated)",
         "SECRET_FILE_READ" | "SECRET_FILE_WRITE" => "Sensitive Credential File Protected",
         "SHELL_SECRET_EXFIL" => "Outbound Credential Exfiltration Blocked",
+        "SHELL_GIT_EXFIL" => "Unauthorized Git Remote/Push Exfiltration Blocked",
         "SHELL_PIPE_TO_EXEC" => "Remote Pipe-to-Shell Execution Blocked",
         "SHELL_DESTRUCTIVE_OP" => "Destructive Shell Operation Blocked",
         "PKG_TYPOSQUAT" => "Slopsquatting / Typosquat Package Blocked",

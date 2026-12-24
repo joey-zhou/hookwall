@@ -536,6 +536,7 @@ pub fn looks_like_rule_id(raw: &str) -> bool {
         "SEMANTIC_",
         "REPO_",
         "MCP_",
+        "MD_",
     ];
     PREFIXES.iter().any(|p| upper.starts_with(p))
 }

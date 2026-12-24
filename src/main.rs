@@ -17,7 +17,7 @@ use hookwall::policy::{
     read_audit_records, update_allowlist, verify_audit_chain, AllowKind, AllowMutation,
     PolicyConfig,
 };
-use hookwall::scan::scan_path;
+use hookwall::scan::{render_github_annotations, render_sarif_report, scan_path};
 use hookwall::ui::{color_enabled, render_guard_alert, render_scan_report};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -190,17 +190,45 @@ fn run_guard(args: &[String]) -> ExitCode {
     ExitCode::from(report.decision.exit_code())
 }
 
+enum ScanFormat {
+    Text,
+    Json,
+    GitHub,
+    Sarif,
+}
+
 fn run_scan(args: &[String]) -> ExitCode {
     let mut target: Option<&str> = None;
-    let mut json_output = false;
+    let mut format = ScanFormat::Text;
 
-    for arg in args {
-        match arg.as_str() {
-            "--json" => json_output = true,
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => format = ScanFormat::Json,
+            "--format" | "-f" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("[hookwall] --format requires one of: text, json, github, sarif");
+                    return ExitCode::FAILURE;
+                };
+                format = match val.to_ascii_lowercase().as_str() {
+                    "text" => ScanFormat::Text,
+                    "json" => ScanFormat::Json,
+                    "github" | "gha" => ScanFormat::GitHub,
+                    "sarif" => ScanFormat::Sarif,
+                    other => {
+                        eprintln!(
+                            "[hookwall] unknown scan format `{other}` (expected: text, json, github, sarif)"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                };
+                i += 2;
+                continue;
+            }
             "-h" | "--help" => {
                 println!(
-                    "Usage: hookwall scan <path> [--json]\n\
-                     Recursively scans a file or repository for hidden Unicode payloads and unsafe agent/Git configs."
+                    "Usage: hookwall scan <path> [--format <text|json|github|sarif>] [--json]\n\
+                     Recursively scans a file or repository for hidden Unicode payloads, Markdown comment/image injections, and unsafe agent/Git configs."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -210,6 +238,7 @@ fn run_scan(args: &[String]) -> ExitCode {
             }
             path => target = Some(path),
         }
+        i += 1;
     }
 
     let target_path = Path::new(target.unwrap_or("."));
@@ -221,16 +250,25 @@ fn run_scan(args: &[String]) -> ExitCode {
         }
     };
 
-    if json_output {
-        if let Ok(serialized) = serde_json::to_string_pretty(&report) {
-            println!("{serialized}");
+    match format {
+        ScanFormat::Text => {
+            let rendered = render_scan_report(&report, color_enabled());
+            if report.findings.is_empty() {
+                print!("{rendered}");
+            } else {
+                eprint!("{rendered}");
+            }
         }
-    } else {
-        let rendered = render_scan_report(&report, color_enabled());
-        if report.findings.is_empty() {
-            print!("{rendered}");
-        } else {
-            eprint!("{rendered}");
+        ScanFormat::Json => {
+            if let Ok(serialized) = serde_json::to_string_pretty(&report) {
+                println!("{serialized}");
+            }
+        }
+        ScanFormat::GitHub => {
+            print!("{}", render_github_annotations(&report));
+        }
+        ScanFormat::Sarif => {
+            println!("{}", render_sarif_report(&report));
         }
     }
 

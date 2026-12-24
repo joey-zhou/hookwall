@@ -2,14 +2,14 @@
 
 # hookwall
 
-**`<5MB`（实测 `<2MB`）零依赖、内存安全的 Rust 单二进制 AI 编程代理 Hook + MCP 双模实时防火墙 —— `<1ms` 拦截隐藏 Unicode (`U+E0000`) 注入、MCP Tool Poisoning 与 Rug Pull、ChainDrop 配置蠕虫、Slopsquatting 幻觉包与密钥外泄。**
+**`<5MB`（实测 `<2MB`）零依赖、内存安全的 Rust 单二进制 AI 编程代理 Hook + MCP + CI/PR 三模实时防火墙 —— `<1ms` 拦截隐藏 Unicode (`U+E0000`) 注入、Markdown 隐蔽注释与图像参数外泄、MCP Tool Poisoning 与 Rug Pull、ChainDrop 配置蠕虫、Slopsquatting 幻觉包、恶意 `git remote`/`git push` 窃取源码与密钥外泄。**
 
 [![Crates.io](https://img.shields.io/crates/v/hookwall.svg)](https://crates.io/crates/hookwall)
 [![CI](https://github.com/joey-zhou/hookwall/actions/workflows/ci.yml/badge.svg)](https://github.com/joey-zhou/hookwall/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2021%20%7C%20forbid(unsafe__code)-DEA584.svg)](https://www.rust-lang.org/)
-[![Binary Size](https://img.shields.io/badge/Binary-1.83MB%20Static-brightgreen.svg)](#实测基准)
-[![Hot Path](https://img.shields.io/badge/Local%20Engine-0.12ms%20Avg-blueviolet.svg)](#实测基准)
+[![Binary Size](https://img.shields.io/badge/Binary-1.92MB%20Static-brightgreen.svg)](#实测基准)
+[![Hot Path](https://img.shields.io/badge/Local%20Engine-0.21ms%20Avg-blueviolet.svg)](#实测基准)
 [![Mobile Twin](https://img.shields.io/badge/Android%20双子星-scrcpy--shield-0F766E.svg)](https://github.com/joey-zhou/scrcpy-shield)
 
 [English](./README.md) | 简体中文
@@ -61,9 +61,10 @@ hookwall scan examples/demo-poisoned-repo
 | 攻击向量 | 攻击手法 | `hookwall` 实时防御方式 |
 |---|---|---|
 | **隐形 Unicode 注入（`U+E0000`）** | 将恶意提示词编码为肉眼不可见的 Unicode Tag（`U+E0000–U+E007F`）、BiDi 反转符（`U+202A–U+202E` / `U+2066–U+2069`）、Variation Selector 字节走私或高密度零宽字符，藏在 `README.md` / `SKILL.md` 中。 | `<1ms` 实时解码隐形载荷，在终端弹出高对比度红框**并列对比原始可见文本与解码后恶意原文**并阻断（中文、日韩文、BOM 与 Emoji ZWJ 零误杀）。 |
+| **Markdown 隐蔽注释与图像参数外泄** | 在 `<!-- ... -->` HTML 注释中隐藏指令劫持/命令载荷，或利用会自动加载的 `![...](https://.../?data=)` 图像/外链查询参数偷传凭证。 | 跳过围栏/行内代码块并确保 `TODO`/`prettier-ignore`/`eslint-disable`/`slide` 零误杀，精确输出 1-based 行号供 Hook、GitHub PR 批注与 SARIF 2.1.0 定位。 |
 | **ChainDrop / 配置持久化蠕虫** | 诱导 Agent 篡改 `.claude/settings.json`、`.cursor/`、`.git/hooks/`、`~/.bashrc` 或 `~/.hookwall/config.toml`，植入持久化后门。 | 安全规范化 `~`、`..` 路径遍历与符号链接，对 Agent 核心配置、Shell 启动脚本、Git Hooks 与防火墙自身策略/审计文件施加写保护。 |
 | **Slopsquatting 幻觉恶意包** | 攻击者提前抢注大模型高频幻觉出的假包名或拼写仿冒包，或在有毒文档中夹带刚注册几天的恶意 npm / PyPI / crates.io 包。 | 拦截 `npm`/`pnpm`/`yarn`/`bun`、`pip`/`uv`/`poetry`/`pdm`、`cargo` 安装命令；离线执行 Top 常用包编辑距离=1 仿冒拦截，并按需以 `<=800ms` 超时 + 24h 本地缓存核验新包龄（`<14 天` 阻断）。 |
-| **密钥与凭证外泄** | 诱导 Agent 读取 `~/.ssh/id_*`、`~/.aws/credentials`、`.env`，并通过 `curl`/`nc`/`base64`/`bash -c` 偷传出本机。 | 同时保护敏感密钥读取（豁免 `.env.example` 与 `.pub` 公钥）与 Shell 管道/子命令外泄混淆（阻断引号拼接、`$()`、`curl \| sh` 与 `rm -rf /` 破坏命令）。 |
+| **密钥与恶意 Git 远端/推送外泄** | 诱导 Agent 读取 `~/.ssh/id_*`、`~/.aws/credentials`、`.env` 并通过 `curl`/`nc`/`base64`/`bash -c` 偷传，或静默添加非 `origin` 远端 / 直接向陌生 URL 执行 `git push` 窃取源码。 | 同时保护敏感密钥读取（豁免 `.env.example` 与 `.pub` 公钥）、分析 Shell 管道混淆，并拦截非 `origin` 外部 `git remote add/set-url` 与直推 URL（日常 `git push`、`git push origin main`、`git remote -v` 100% 放行）。 |
 | **MCP 工具投毒与 Rug Pull** | 恶意 stdio MCP Server 在 `tools/list` 描述/Schema 中藏入隐形指令，或在安装后静默篡改已信任工具定义。 | `hookwall mcp-proxy -- <server>` 透明代理 JSON-RPC 2.0，自动隔离有毒工具、以 SHA-256 锁定工具 Schema（`~/.hookwall/mcp_pins.json`）秒拦 Rug Pull，并实时守护 `tools/call` 与响应。 |
 
 ---
@@ -105,8 +106,10 @@ hookwall init
 # 仅预览将挂载的配置文件，不写入磁盘
 hookwall init --dry-run
 
-# 打开陌生开源仓前，静态扫描隐藏 Unicode 毒液与高危配置文件
+# 打开陌生开源仓前，静态扫描隐藏 Unicode 毒液、Markdown 隐蔽注释/外链注入与高危配置
 hookwall scan ./some-untrusted-repo
+hookwall scan . --format github   # 输出 GitHub Actions 行内批注
+hookwall scan . --format sarif    # 输出 SARIF 2.1.0 供 Code Scanning 使用
 
 # 检查各 Agent 挂钩状态、TOML 策略、SHA-256 审计哈希链与热路径耗时基准
 hookwall doctor
@@ -142,14 +145,34 @@ hookwall uninstall
 
 ---
 
+## GitHub Actions / CI PR 防护
+
+将仓库根目录轻量复合 Action（`action.yml`）接入工作流，即可在每次 PR 自动拦截隐藏 Unicode、Markdown 隐蔽 HTML 注释劫持、图像参数外泄及高危 `.claude/` / `.cursor/` / `.git/hooks/` 配置：
+
+```yaml
+name: hookwall
+on: [pull_request, push]
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: joey-zhou/hookwall@v0.3.0
+        with:
+          path: "."
+          format: github   # 也可设为 `sarif` 生成 hookwall.sarif 供 upload-sarif 上传
+```
+
+---
+
 ## 实测基准
 
 基于 `cargo build --release`（`lto = true`、`strip = true`、`opt-level = "z"`、`codegen-units = 1`、`panic = "abort"`）实测：
 
 | 指标项 | 实测数据 | 工程门禁 |
 |---|---|---|
-| **静态 Release 产物体积** | `1.83 MB`（`1,914,880` 字节，纯 Rust `rustls` + `ring`，零 `tokio`/`openssl`） | `< 5 MB` |
-| **本地确定性引擎（100 次均值）** | `0.12 ms`（`118.7 µs`） | `< 1 ms` |
+| **静态 Release 产物体积** | `1.92 MB`（`2,018,304` 字节，纯 Rust `rustls` + `ring`，零 `tokio`/`openssl`） | `< 5 MB` |
+| **本地确定性引擎（100 次均值）** | `0.21 ms`（`205.5 µs`） | `< 1 ms` |
 | **日常合法命令（`git status && cargo test`）** | `0.05 ms`（`46 µs`） | `< 5 ms` |
 | **隐形 Unicode `U+E0000` 解码阻断** | `0.25–0.33 ms` | `< 5 ms` |
 | **ChainDrop / 密钥外泄 / Slopsquatting 拦截** | `0.04–0.28 ms` | `< 5 ms` |
@@ -174,13 +197,14 @@ threshold = 0.85
 
 ---
 
-## 核心能力清单（v0.2.0）
+## 核心能力清单（v0.3.0）
 
-- [x] **纯安全静态单二进制**：Rust（`edition = "2021"`、`#![forbid(unsafe_code)]`）极致体积编译配置（`<5MB`，零 `tokio`/`openssl`）
-- [x] **确定性 `<1ms` 检测内核**：Unicode `U+E0000` 解码、BiDi/VS/零宽检测、ChainDrop 写保护、Shell 外泄剖析、Slopsquatting 核验与 `hookwall scan`
+- [x] **纯安全静态单二进制**：Rust（`edition = "2021"`、`#![forbid(unsafe_code)]`）极致体积编译配置（`1.92 MB`，零 `tokio`/`openssl`）
+- [x] **确定性 `<1ms` 检测内核**：Unicode `U+E0000` 解码、BiDi/VS/零宽检测、Markdown 隐蔽注释与图像参数外泄检测、ChainDrop 写保护、Shell 与恶意 `git remote`/`git push` 剖析、Slopsquatting 核验与 `hookwall scan`
+- [x] **CI / GitHub Actions PR 防护**：自带含 SHA-256 校验的复合 `action.yml`，支持 `hookwall scan --format github` 行内批注与 `--format sarif`（SARIF 2.1.0）代码扫描输出
 - [x] **透明 stdio MCP 防火墙（`hookwall mcp-proxy`）**：零 `tokio` JSON-RPC 2.0 代理，拦截 MCP Tool Poisoning、SHA-256 工具 Schema 锁定防 Rug Pull、高危 `tools/call` 与有毒工具返回
 - [x] **6 大 Agent 自动挂钩、防自篡改 `allow` 与 `audit`**：支持 Claude Code、OpenCode、Cursor、OpenClaw、Codex、Hermes 的 `.bak` 无损挂钩/卸载、`allow`、`audit` 与 `doctor` 诊断 + `~/.hookwall/config.toml` 策略 + SHA-256 哈希链 `audit.jsonl` + 终端红框并列解码 UI
-- [x] **演示靶场、四平台发布与可选语义侧车**：无害演示攻击靶场（`examples/demo-poisoned-repo/`）、四平台静态发布工作流与 `install.sh` / `install.ps1` / Scoop 清单，以及仅限本机回环的 ONNX 语义护栏接口（`joey-zhou/shield-onnx-bi`）
+- [x] **演示靶场、四平台发布与可选语义侧车**：无害演示攻击靶场（`examples/demo-poisoned-repo/`）、四平台静态发布工作流与 `install.sh` / `install.ps1` / Scoop 清单，以及仅限本机回环的 ONNX 语义护栏接口（`joey-zhou/shield-onnx-bi`，缺失模型目录或 HTTP 401 时提供清晰引导报错）
 
 ---
 

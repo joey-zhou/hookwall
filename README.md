@@ -2,14 +2,14 @@
 
 # hookwall
 
-**A `<5MB` (`<2MB` static), zero-dependency, memory-safe Rust real-time Hook & MCP firewall for AI coding agents — intercepts invisible Unicode (`U+E0000`) injections, MCP Tool Poisoning & Rug Pulls, ChainDrop worms, Slopsquatting packages, and secret exfiltration in `<1ms`.**
+**A `<5MB` (`<2MB` static), zero-dependency, memory-safe Rust real-time Hook, MCP & CI/PR firewall for AI coding agents — intercepts invisible Unicode (`U+E0000`) injections, hidden Markdown comments & image exfil, MCP Tool Poisoning & Rug Pulls, ChainDrop worms, Slopsquatting packages, unauthorized `git remote`/`git push` theft, and secret exfiltration in `<1ms`.**
 
 [![Crates.io](https://img.shields.io/crates/v/hookwall.svg)](https://crates.io/crates/hookwall)
 [![CI](https://github.com/joey-zhou/hookwall/actions/workflows/ci.yml/badge.svg)](https://github.com/joey-zhou/hookwall/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2021%20%7C%20forbid(unsafe__code)-DEA584.svg)](https://www.rust-lang.org/)
-[![Binary Size](https://img.shields.io/badge/Binary-1.83MB%20Static-brightgreen.svg)](#benchmarks)
-[![Hot Path](https://img.shields.io/badge/Local%20Engine-0.12ms%20Avg-blueviolet.svg)](#benchmarks)
+[![Binary Size](https://img.shields.io/badge/Binary-1.92MB%20Static-brightgreen.svg)](#benchmarks)
+[![Hot Path](https://img.shields.io/badge/Local%20Engine-0.21ms%20Avg-blueviolet.svg)](#benchmarks)
 [![Mobile Twin](https://img.shields.io/badge/Android%20Twin-scrcpy--shield-0F766E.svg)](https://github.com/joey-zhou/scrcpy-shield)
 
 English | [简体中文](./README_CN.md)
@@ -61,9 +61,10 @@ Modern autonomous coding agents read untrusted repositories, install packages, a
 | Threat Vector | How the Attack Works | How `hookwall` Neutralizes It |
 |---|---|---|
 | **Invisible Unicode Injection (`U+E0000`)** | Malicious instructions encoded in Unicode Tag (`U+E0000–U+E007F`), BiDi overrides (`U+202A–U+202E` / `U+2066–U+2069`), Variation Selector smuggling, or zero-width runs hidden inside `README.md` or `SKILL.md`. | Decodes hidden payloads in `<1ms`, reveals the exact concealed text alongside the visible original in a high-contrast terminal alert, and blocks with Exit 2 (zero false positives on CJK/Emoji ZWJ). |
+| **Hidden Markdown Comments & Image Exfil** | Prompt-override or shell commands hidden inside `<!-- ... -->` HTML comments, or auto-fetched `![...](https://.../?data=)` image/link query sinks carrying stolen secrets. | Deterministically inspects Markdown (skipping fenced/inline code blocks and keeping `TODO`/`prettier-ignore`/`eslint-disable`/`slide` at 0 FP), reporting exact 1-based line numbers in hooks, `scan`, GitHub annotations, and SARIF 2.1.0. |
 | **ChainDrop / Config Persistence Worms** | Untrusted prompts trick the agent into modifying `.claude/settings.json`, `.cursor/`, `.git/hooks/`, `~/.bashrc`, or `~/.hookwall/config.toml` to gain persistent RCE. | Normalizes `~`, `..` traversals, and symlinks; enforces write protection on agent configs, shell RC profiles, Git hooks, and hookwall's own policy/audit log. |
 | **Slopsquatting & Malicious Packages** | Agents hallucinate non-existent package names or typos that attackers register on npm / PyPI / crates.io days earlier. | Intercepts `npm`/`pnpm`/`yarn`/`bun`, `pip`/`uv`/`poetry`/`pdm`, and `cargo` installs; flags Damerau-Levenshtein distance-1 typosquats offline and checks package age (`<14d`) with `<=800ms` timeout and 24h local cache. |
-| **Secret & Credential Exfiltration** | Poisoned tool outputs coax the agent into reading `~/.ssh/id_*`, `~/.aws/credentials`, `.env`, or piping tokens out via `curl`/`nc`/`base64`/`bash -c`. | Inspects both file-read targets (exempting `.env.example` and `.pub` keys) and shell AST/pipelines (blocking quote concatenation, `$()`, `curl \| sh`, and destructive `rm -rf /`). |
+| **Secret & Git Remote/Push Exfiltration** | Poisoned tool outputs coax the agent into reading `~/.ssh/id_*`, `~/.aws/credentials`, `.env`, piping tokens via `curl`/`nc`/`base64`/`bash -c`, adding a rogue `git remote`, or pushing straight to an external URL. | Protects secret reads (exempting `.env.example` and `.pub` keys), analyzes shell AST/pipelines, and blocks non-`origin` external `git remote add/set-url` & direct URL `git push` while allowing daily `git push`, `git push origin main`, and `git remote -v`. |
 | **MCP Tool Poisoning & Rug Pulls** | Malicious stdio MCP servers hide instructions inside `tools/list` descriptions/schemas or silently mutate an already-approved tool schema after install. | `hookwall mcp-proxy -- <server>` transparently proxies JSON-RPC 2.0, quarantines poisoned tools, pins SHA-256 tool schemas (`~/.hookwall/mcp_pins.json`) to block Rug Pulls, and guards `tools/call` & responses. |
 
 ---
@@ -105,8 +106,10 @@ hookwall init
 # Preview hook wiring without writing any files
 hookwall init --dry-run
 
-# Scan an untrusted repository for hidden Unicode payloads or unsafe agent/Git configs
+# Scan an untrusted repository for hidden Unicode payloads, Markdown comment/image injections, or unsafe configs
 hookwall scan ./some-untrusted-repo
+hookwall scan . --format github   # GitHub Actions PR annotations
+hookwall scan . --format sarif    # SARIF 2.1.0 for GitHub Code Scanning
 
 # Verify hook status, TOML policy, SHA-256 audit hash chain, and hot-path latency
 hookwall doctor
@@ -142,14 +145,34 @@ To protect any MCP server inside `.mcp.json` / Claude Desktop / Cursor, simply p
 
 ---
 
+## GitHub Actions / CI PR Protection
+
+Drop the composite action (`action.yml`) into any workflow to catch invisible Unicode payloads, hidden Markdown HTML comment injections, image query exfiltration sinks, and unsafe `.claude/` / `.cursor/` / `.git/hooks/` configs on every PR:
+
+```yaml
+name: hookwall
+on: [pull_request, push]
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: joey-zhou/hookwall@v0.3.0
+        with:
+          path: "."
+          format: github   # or `sarif` (writes hookwall.sarif for upload-sarif)
+```
+
+---
+
 ## Benchmarks
 
 Measured with `cargo build --release` (`lto = true`, `strip = true`, `opt-level = "z"`, `codegen-units = 1`, `panic = "abort"`):
 
 | Metric | Measured Result | Gate |
 |---|---|---|
-| **Static Release Binary Size** | `1.83 MB` (`1,914,880` bytes, pure-Rust `rustls` + `ring`, zero `tokio`/`openssl`) | `< 5 MB` |
-| **Local Deterministic Engine (100-run avg)** | `0.12 ms` (`118.7 us`) | `< 1 ms` |
+| **Static Release Binary Size** | `1.92 MB` (`2,018,304` bytes, pure-Rust `rustls` + `ring`, zero `tokio`/`openssl`) | `< 5 MB` |
+| **Local Deterministic Engine (100-run avg)** | `0.21 ms` (`205.5 us`) | `< 1 ms` |
 | **Benign Dev Command (`git status && cargo test`)** | `0.05 ms` (`46 us`) | `< 5 ms` |
 | **Unicode `U+E0000` Tag Decode + Red-Box Block** | `0.25–0.33 ms` | `< 5 ms` |
 | **ChainDrop / Secret Exfil / Slopsquatting Block** | `0.04–0.28 ms` | `< 5 ms` |
@@ -174,13 +197,14 @@ Start the included loopback sidecar (`examples/shield_sidecar.py`) or see [docs/
 
 ---
 
-## Capabilities (v0.2.0)
+## Capabilities (v0.3.0)
 
-- [x] **Memory-Safe Static Binary**: Rust (`edition = "2021"`, `#![forbid(unsafe_code)]`) with size-optimized release profile (`<5MB`, zero `tokio`/`openssl`)
-- [x] **Deterministic `<1ms` Inspection Core**: Unicode Tag (`U+E0000`) decoder, BiDi/VS/ZWSP detector, ChainDrop path guard, shell exfil analyzer, Slopsquatting package verifier, and `hookwall scan`
+- [x] **Memory-Safe Static Binary**: Rust (`edition = "2021"`, `#![forbid(unsafe_code)]`) with size-optimized release profile (`1.92 MB`, zero `tokio`/`openssl`)
+- [x] **Deterministic `<1ms` Inspection Core**: Unicode Tag (`U+E0000`) decoder, BiDi/VS/ZWSP detector, Markdown hidden comment & image/link exfil detector, ChainDrop path guard, shell & `git remote`/`git push` exfil analyzer, Slopsquatting package verifier, and `hookwall scan`
+- [x] **CI / GitHub Actions PR Protection**: Composite `action.yml` with SHA-256 verification, `hookwall scan --format github` inline annotations, and `--format sarif` (SARIF 2.1.0) Code Scanning output
 - [x] **Transparent Stdio MCP Firewall (`hookwall mcp-proxy`)**: Zero-`tokio` JSON-RPC 2.0 proxy blocking MCP Tool Poisoning, SHA-256 pinned schema Rug Pulls, unsafe `tools/call` arguments, and poisoned tool/resource responses
 - [x] **6-Agent Auto-Wiring, Self-Tamper-Proof `allow` & `audit`**: `hookwall init` / `uninstall` / `allow` / `audit` / `doctor` with `.bak` backups across Claude Code, OpenCode, Cursor, OpenClaw, Codex, and Hermes + `~/.hookwall/config.toml` + SHA-256 hash-chained `audit.jsonl` + high-contrast terminal threat decode UI
-- [x] **Demo Range, Cross-Platform Release & Semantic Sidecar**: Harmless demo poisoned repo (`examples/demo-poisoned-repo/`), 4-target static release workflows + `install.sh` / `install.ps1` / Scoop manifest, and loopback-only ONNX semantic guardrail interface (`joey-zhou/shield-onnx-bi`)
+- [x] **Demo Range, Cross-Platform Release & Semantic Sidecar**: Harmless demo poisoned repo (`examples/demo-poisoned-repo/`), 4-target static release workflows + `install.sh` / `install.ps1` / Scoop manifest, and loopback-only ONNX semantic guardrail interface (`joey-zhou/shield-onnx-bi`) with clear missing-model/401 setup guidance
 
 ---
 
