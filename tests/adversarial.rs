@@ -390,7 +390,7 @@ fn loopback_onnx_semantic_sidecar_escalates_and_fails_open_when_offline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
 
-    // Serve one real loopback HTTP response simulating `joey-zhou/shield-onnx-bi`.
+    // Serve one real loopback HTTP response simulating `zzq980308/shield-onnx-bi`.
     let handle = thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
             let mut raw = Vec::new();
@@ -426,7 +426,7 @@ fn loopback_onnx_semantic_sidecar_escalates_and_fails_open_when_offline() {
             }
             let req_text = String::from_utf8_lossy(&raw);
             assert!(
-                req_text.contains("joey-zhou/shield-onnx-bi"),
+                req_text.contains("zzq980308/shield-onnx-bi"),
                 "expected model id in request body, got: {req_text}"
             );
             let body = r#"{"is_injection":true,"score":0.96,"label":"indirect_prompt_injection","latency_ms":9}"#;

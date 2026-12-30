@@ -182,13 +182,13 @@ Measured with `cargo build --release` (`lto = true`, `strip = true`, `opt-level 
 
 ## Optional Local ONNX Semantic Guardrail
 
-`hookwall` ships with **zero ML runtime dependencies** so the core binary stays under `2MB`. If you also want secondary natural-language indirect prompt-injection scoring on untrusted tool outputs, enable the loopback-only HTTP/JSON sidecar in `~/.hookwall/config.toml` paired with the Apache-2.0 bilingual guardrail [`joey-zhou/shield-onnx-bi`](https://huggingface.co/joey-zhou/shield-onnx-bi) (`16ms` pure-CPU, `1.28%` hard-benign DevOps FPR) or any compatible local ONNX classifier:
+`hookwall` ships with **zero ML runtime dependencies** so the core binary stays under `2MB`. If you also want secondary natural-language indirect prompt-injection scoring on untrusted tool outputs, enable the loopback-only HTTP/JSON sidecar in `~/.hookwall/config.toml` paired with the Apache-2.0 bilingual guardrail [`zzq980308/shield-onnx-bi`](https://huggingface.co/zzq980308/shield-onnx-bi) (`16ms` pure-CPU, `1.28%` hard-benign DevOps FPR) or any compatible local ONNX classifier:
 
 ```toml
 [semantic]
 enabled = true
 endpoint = "http://127.0.0.1:18090/scan"
-model_id = "joey-zhou/shield-onnx-bi"
+model_id = "zzq980308/shield-onnx-bi"
 timeout_ms = 300
 threshold = 0.85
 ```
@@ -204,7 +204,7 @@ Start the included loopback sidecar (`examples/shield_sidecar.py`) or see [docs/
 - [x] **CI / GitHub Actions PR Protection**: Composite `action.yml` with SHA-256 verification, `hookwall scan --format github` inline annotations, and `--format sarif` (SARIF 2.1.0) Code Scanning output
 - [x] **Transparent Stdio MCP Firewall (`hookwall mcp-proxy`)**: Zero-`tokio` JSON-RPC 2.0 proxy blocking MCP Tool Poisoning, SHA-256 pinned schema Rug Pulls, unsafe `tools/call` arguments, and poisoned tool/resource responses
 - [x] **6-Agent Auto-Wiring, Self-Tamper-Proof `allow` & `audit`**: `hookwall init` / `uninstall` / `allow` / `audit` / `doctor` with `.bak` backups across Claude Code, OpenCode, Cursor, OpenClaw, Codex, and Hermes + `~/.hookwall/config.toml` + SHA-256 hash-chained `audit.jsonl` + high-contrast terminal threat decode UI
-- [x] **Demo Range, Cross-Platform Release & Semantic Sidecar**: Harmless demo poisoned repo (`examples/demo-poisoned-repo/`), 4-target static release workflows + `install.sh` / `install.ps1` / Scoop manifest, and loopback-only ONNX semantic guardrail interface (`joey-zhou/shield-onnx-bi`) with clear missing-model/401 setup guidance
+- [x] **Demo Range, Cross-Platform Release & Semantic Sidecar**: Harmless demo poisoned repo (`examples/demo-poisoned-repo/`), 4-target static release workflows + `install.sh` / `install.ps1` / Scoop manifest, and loopback-only ONNX semantic guardrail interface (`zzq980308/shield-onnx-bi`) with clear missing-model/401 setup guidance
 
 ---
 
@@ -214,7 +214,7 @@ Start the included loopback sidecar (`examples/shield_sidecar.py`) or see [docs/
 |---|---|---|
 | **[`hookwall`](https://github.com/joey-zhou/hookwall)** | **Desktop AI Coding Agents** (Shell, Files, Unicode `U+E0000`, Slopsquatting, ChainDrop) | `<5MB` `#![forbid(unsafe_code)]` Rust binary + `127.0.0.1:18090` ONNX sidecar contract |
 | **[`freehand-box`](https://github.com/joey-zhou/freehand-box)** | **Sandboxed FreeHand Runtime** (Native Windows ConPTY, workspace jail, Job Object / Landlock, `--max-cost` hard breaker, JSONL replay) | `<2MB` `#![forbid(unsafe_code)]` Rust binary + one-flag `--hook-preset hookwall` & `shield-onnx-bi` SPI |
-| **[`scrcpy-shield`](https://github.com/joey-zhou/scrcpy-shield)** | **Mobile Android AI Agents** (`scrcpy` 60fps WebCodecs HUD, MCP UI Tree, Protected App Vault, Red-Crosshair Gate) | `<2MB` `#![forbid(unsafe_code)]` Rust binary + shared `joey-zhou/shield-onnx-bi` loopback contract |
+| **[`scrcpy-shield`](https://github.com/joey-zhou/scrcpy-shield)** | **Mobile Android AI Agents** (`scrcpy` 60fps WebCodecs HUD, MCP UI Tree, Protected App Vault, Red-Crosshair Gate) | `<2MB` `#![forbid(unsafe_code)]` Rust binary + shared `zzq980308/shield-onnx-bi` loopback contract |
 
 ---
 

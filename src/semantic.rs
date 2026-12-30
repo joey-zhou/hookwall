@@ -8,7 +8,7 @@ use crate::event::{Finding, Severity, ThreatCategory};
 pub const DEFAULT_SEMANTIC_ENDPOINT: &str = "http://127.0.0.1:18090/scan";
 
 /// Default public HuggingFace ONNX guardrail model supported by the optional semantic sidecar.
-pub const DEFAULT_SEMANTIC_MODEL: &str = "joey-zhou/shield-onnx-bi";
+pub const DEFAULT_SEMANTIC_MODEL: &str = "zzq980308/shield-onnx-bi";
 
 /// Configuration for the optional local loopback ONNX semantic guardrail sidecar.
 /// Disabled by default so the core binary carries zero ML runtime overhead.
@@ -68,7 +68,7 @@ impl SemanticChecker for NoopSemanticChecker {
 }
 
 /// Loopback-only HTTP/JSON client for invoking an external offline ONNX guardrail sidecar
-/// serving `joey-zhou/shield-onnx-bi` (never sends user content to external hosts).
+/// serving `zzq980308/shield-onnx-bi` (never sends user content to external hosts).
 #[derive(Debug, Clone)]
 pub struct LoopbackSemanticClient {
     config: SemanticConfig,
@@ -195,7 +195,7 @@ mod tests {
         assert!(!is_loopback_endpoint("http://127.0.0.1@evil.example/scan"));
 
         let mut cfg = SemanticConfig::default();
-        assert_eq!(cfg.model_id, "joey-zhou/shield-onnx-bi");
+        assert_eq!(cfg.model_id, "zzq980308/shield-onnx-bi");
         cfg.enabled = true;
         cfg.endpoint = "https://remote.example/scan".to_string();
         assert!(LoopbackSemanticClient::new(cfg).is_err());

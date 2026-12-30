@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Loopback-only offline ONNX semantic guardrail sidecar for hookwall.
 
-Serves `joey-zhou/shield-onnx-bi` (or any compatible HuggingFace ONNX sequence classifier)
+Serves `zzq980308/shield-onnx-bi` (or any compatible HuggingFace ONNX sequence classifier)
 strictly on 127.0.0.1 so untrusted prompts and code never leave the local machine.
 
 Dependencies:
@@ -20,7 +20,7 @@ from pathlib import Path
 import sys
 import time
 
-MODEL_REPO = "joey-zhou/shield-onnx-bi"
+MODEL_REPO = "zzq980308/shield-onnx-bi"
 
 
 def format_missing_model_help(model_dir: Path, missing: list[str]) -> str:

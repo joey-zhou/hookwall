@@ -789,7 +789,7 @@ packages = []
 # Optional local loopback ONNX semantic guardrail sidecar (disabled by default)
 enabled = false
 endpoint = "http://127.0.0.1:18090/scan"
-model_id = "joey-zhou/shield-onnx-bi"
+model_id = "zzq980308/shield-onnx-bi"
 timeout_ms = 300
 threshold = 0.85
 "#

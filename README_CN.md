@@ -182,13 +182,13 @@ jobs:
 
 ## 可选本地离线 ONNX 语义防火墙
 
-`hookwall` 核心二进制保持 **零 ML 运行时依赖**（`<2MB`）。如需对长文本工具输出追加自然语言间接注入二级语义复核，可在 `~/.hookwall/config.toml` 中开启仅限本机回环的 Loopback Sidecar 接口，默认推荐配合 Apache-2.0 中英双语护栏 [`joey-zhou/shield-onnx-bi`](https://huggingface.co/joey-zhou/shield-onnx-bi)（纯 CPU `~16ms`、高危合法运维误杀 `1.28%`）或任意兼容该协议的本地离线 ONNX 分类器：
+`hookwall` 核心二进制保持 **零 ML 运行时依赖**（`<2MB`）。如需对长文本工具输出追加自然语言间接注入二级语义复核，可在 `~/.hookwall/config.toml` 中开启仅限本机回环的 Loopback Sidecar 接口，默认推荐配合 Apache-2.0 中英双语护栏 [`zzq980308/shield-onnx-bi`](https://huggingface.co/zzq980308/shield-onnx-bi)（纯 CPU `~16ms`、高危合法运维误杀 `1.28%`）或任意兼容该协议的本地离线 ONNX 分类器：
 
 ```toml
 [semantic]
 enabled = true
 endpoint = "http://127.0.0.1:18090/scan"
-model_id = "joey-zhou/shield-onnx-bi"
+model_id = "zzq980308/shield-onnx-bi"
 timeout_ms = 300
 threshold = 0.85
 ```
@@ -204,7 +204,7 @@ threshold = 0.85
 - [x] **CI / GitHub Actions PR 防护**：自带含 SHA-256 校验的复合 `action.yml`，支持 `hookwall scan --format github` 行内批注与 `--format sarif`（SARIF 2.1.0）代码扫描输出
 - [x] **透明 stdio MCP 防火墙（`hookwall mcp-proxy`）**：零 `tokio` JSON-RPC 2.0 代理，拦截 MCP Tool Poisoning、SHA-256 工具 Schema 锁定防 Rug Pull、高危 `tools/call` 与有毒工具返回
 - [x] **6 大 Agent 自动挂钩、防自篡改 `allow` 与 `audit`**：支持 Claude Code、OpenCode、Cursor、OpenClaw、Codex、Hermes 的 `.bak` 无损挂钩/卸载、`allow`、`audit` 与 `doctor` 诊断 + `~/.hookwall/config.toml` 策略 + SHA-256 哈希链 `audit.jsonl` + 终端红框并列解码 UI
-- [x] **演示靶场、四平台发布与可选语义侧车**：无害演示攻击靶场（`examples/demo-poisoned-repo/`）、四平台静态发布工作流与 `install.sh` / `install.ps1` / Scoop 清单，以及仅限本机回环的 ONNX 语义护栏接口（`joey-zhou/shield-onnx-bi`，缺失模型目录或 HTTP 401 时提供清晰引导报错）
+- [x] **演示靶场、四平台发布与可选语义侧车**：无害演示攻击靶场（`examples/demo-poisoned-repo/`）、四平台静态发布工作流与 `install.sh` / `install.ps1` / Scoop 清单，以及仅限本机回环的 ONNX 语义护栏接口（`zzq980308/shield-onnx-bi`，缺失模型目录或 HTTP 401 时提供清晰引导报错）
 
 ---
 
@@ -214,7 +214,7 @@ threshold = 0.85
 |---|---|---|
 | **[`hookwall`](https://github.com/joey-zhou/hookwall)** | **PC 端 AI 编程代理防火墙**（Shell 管道、密钥外泄、隐形 `U+E0000` 注入、幻觉包、ChainDrop） | `<5MB` 纯安全 Rust 单二进制 + `127.0.0.1:18090` ONNX 侧车协议 |
 | **[`freehand-box`](https://github.com/joey-zhou/freehand-box)** | **FreeHand 安全沙盒运行时**（原生 Windows ConPTY、工作区白名单、Job Object / Landlock、`--max-cost` 硬熔断、JSONL 复盘） | `<2MB` 纯安全 Rust 单二进制 + 一行 `--hook-preset hookwall` / `shield-onnx-bi` 联动 |
-| **[`scrcpy-shield`](https://github.com/joey-zhou/scrcpy-shield)** | **Android 端 AI 控屏防火墙**（`scrcpy` 60fps WebCodecs HUD、MCP 压缩无障碍树、黑屏保险箱、红十字审批） | `<2MB` 纯安全 Rust 单二进制 + 共享 `joey-zhou/shield-onnx-bi` 环回协议 |
+| **[`scrcpy-shield`](https://github.com/joey-zhou/scrcpy-shield)** | **Android 端 AI 控屏防火墙**（`scrcpy` 60fps WebCodecs HUD、MCP 压缩无障碍树、黑屏保险箱、红十字审批） | `<2MB` 纯安全 Rust 单二进制 + 共享 `zzq980308/shield-onnx-bi` 环回协议 |
 
 ---
 

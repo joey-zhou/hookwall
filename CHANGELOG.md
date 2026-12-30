@@ -27,7 +27,7 @@ All notable changes to `hookwall` are documented in this file.
 - Transparent stdio MCP firewall proxy (`hookwall mcp-proxy`) blocking Tool Poisoning, SHA-256 pinned schema Rug Pulls, unsafe `tools/call` arguments, and poisoned responses.
 - `hookwall audit` CLI to inspect, filter, and verify SHA-256 hash-chained `audit.jsonl` records.
 - `hookwall allow` CLI with lossless TOML updates, automatic `.bak` backup, and self-tamper protection.
-- Loopback-only `examples/shield_sidecar.py` for `joey-zhou/shield-onnx-bi`.
+- Loopback-only `examples/shield_sidecar.py` for `zzq980308/shield-onnx-bi`.
 - Scoop manifest (`bucket/hookwall.json`) and ecosystem links (`scrcpy-shield`, `freehand-box`).
 
 ## [0.1.0] - 2026-12-10
