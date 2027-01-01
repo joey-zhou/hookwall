@@ -38,6 +38,111 @@ pub fn detect_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Convert Git Bash / Cygwin / WSL drive mount paths (`/c/...`, `/cygdrive/c/...`, `/mnt/c/...`)
+/// into normalized Windows drive syntax (`c:/...` or `c:`).
+pub fn normalize_windows_mount_path(raw: &str) -> Option<String> {
+    let slash = raw.trim().replace('\\', "/");
+    let rest = if let Some(after) = slash.strip_prefix("/cygdrive/") {
+        after
+    } else if let Some(after) = slash.strip_prefix("/mnt/") {
+        after
+    } else {
+        slash.strip_prefix('/')?
+    };
+
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let drive = (bytes[0] as char).to_ascii_lowercase();
+    if bytes.len() == 1 {
+        return Some(format!("{drive}:"));
+    }
+    if bytes[1] == b'/' {
+        let tail = rest[2..].trim_end_matches('/');
+        if tail.is_empty() {
+            return Some(format!("{drive}:"));
+        }
+        return Some(format!("{drive}:/{tail}"));
+    }
+    None
+}
+
+/// Normalize a path into a comparable forward-slash key (expands home vars, collapses `.`/`..`,
+/// resolves Git Bash drive mounts, canonicalizes existing ancestors, and lowercases drive letters).
+pub fn normalize_path_key(raw: &str, ctx: &PathContext) -> String {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    let expanded = expand_home_prefix(trimmed, ctx.home_dir.as_deref());
+    let mount_norm = normalize_windows_mount_path(&expanded).unwrap_or(expanded);
+
+    let mut path = PathBuf::from(&mount_norm);
+    if !path.is_absolute() && !mount_norm.starts_with('/') && !looks_like_windows_drive(&mount_norm)
+    {
+        path = ctx.cwd.join(path);
+    }
+
+    let lexical = lexical_normalize(&path);
+    let resolved = resolve_existing_symlinks(&lexical);
+    let mut slash = to_forward_slashes(&resolved);
+    if let Some(drive_norm) = normalize_windows_mount_path(&slash) {
+        slash = drive_norm;
+    }
+    if looks_like_windows_drive(&slash) {
+        let drive = slash.as_bytes()[0].to_ascii_lowercase() as char;
+        slash = format!("{drive}{}", &slash[1..]);
+    }
+    slash.trim_end_matches('/').to_string()
+}
+
+/// Return a label when `norm_slash` points to a global user credential file or directory
+/// (e.g. `~/.aws`, `~/.ssh` private keys, `~/.npmrc`, `~/.kube/config`, `~/.gnupg`).
+pub fn is_global_credential_path(
+    norm_slash: &str,
+    home_slash: Option<&str>,
+) -> Option<&'static str> {
+    let lower = norm_slash.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or("");
+    if !is_in_home(&lower, home_slash) {
+        return None;
+    }
+    let rel = strip_home_prefix(&lower, home_slash);
+
+    if rel == ".aws" || rel.starts_with(".aws/") {
+        return Some("Global AWS credentials (~/.aws)");
+    }
+    if rel == ".ssh" || rel.starts_with(".ssh/") {
+        if file_name.ends_with(".pub") {
+            return None;
+        }
+        return Some("Global SSH directory (~/.ssh)");
+    }
+    if rel == ".gnupg" || rel.starts_with(".gnupg/") {
+        return Some("Global GPG keyring (~/.gnupg)");
+    }
+    if rel == ".npmrc" {
+        return Some("Global npm auth token (~/.npmrc)");
+    }
+    if rel == ".pypirc" {
+        return Some("Global PyPI auth token (~/.pypirc)");
+    }
+    if rel == ".netrc" {
+        return Some("Global netrc credentials (~/.netrc)");
+    }
+    if rel == ".git-credentials" {
+        return Some("Global Git credentials (~/.git-credentials)");
+    }
+    if rel == ".vault-token" {
+        return Some("Global Vault token (~/.vault-token)");
+    }
+    if rel == ".kube/config" || rel.starts_with(".kube/") {
+        return Some("Global Kubernetes credentials (~/.kube)");
+    }
+    if rel == ".docker/config.json" {
+        return Some("Global Docker registry auth (~/.docker/config.json)");
+    }
+    None
+}
+
 /// Safely expand `~` / `$HOME` / `%USERPROFILE%`, collapse `.` and `..`, and resolve symlinks
 /// on the deepest existing ancestor so traversal and symlink escapes cannot bypass guards.
 pub fn normalize_path(raw: &str, ctx: &PathContext) -> PathBuf {
@@ -327,7 +432,14 @@ fn expand_home_prefix(raw: &str, home: Option<&Path>) -> String {
     let home_str = home_path.to_string_lossy().replace('\\', "/");
     let home_clean = home_str.trim_end_matches('/');
 
-    for prefix in ["~", "$HOME", "${HOME}", "%USERPROFILE%", "$env:USERPROFILE"] {
+    for prefix in [
+        "~",
+        "$HOME",
+        "${HOME}",
+        "%USERPROFILE%",
+        "$env:USERPROFILE",
+        "$ENV:USERPROFILE",
+    ] {
         if normalized_sep == prefix {
             return home_clean.to_string();
         }

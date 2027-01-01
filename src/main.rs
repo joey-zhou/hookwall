@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
-use hookwall::adapter::{adapter_for, all_adapters, AgentAdapter};
+use hookwall::adapter::{
+    adapter_for, all_adapters, probe_extra_agents, AgentAdapter, AgentHookStatus,
+};
 use hookwall::event::{Decision, HookEvent, Phase, SourceAgent};
 use hookwall::inspect::pathguard::detect_home_dir;
 use hookwall::inspect::{inspect_event_with_policy, InspectOptions};
@@ -18,7 +20,11 @@ use hookwall::policy::{
     PolicyConfig,
 };
 use hookwall::scan::{render_github_annotations, render_sarif_report, scan_path};
-use hookwall::ui::{color_enabled, render_guard_alert, render_scan_report};
+use hookwall::semantic::probe_sidecar;
+use hookwall::ui::{
+    color_enabled, render_doctor_report, render_guard_alert, render_scan_report, AuditDoctorStatus,
+    BenchmarkDoctorStatus, DoctorReport, PolicyDoctorStatus,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -475,6 +481,7 @@ fn run_uninstall(args: &[String]) -> ExitCode {
 fn run_doctor(args: &[String]) -> ExitCode {
     let mut config_override: Option<PathBuf> = None;
     let mut audit_override: Option<PathBuf> = None;
+    let mut json_output = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -497,10 +504,15 @@ fn run_doctor(args: &[String]) -> ExitCode {
                 i += 2;
                 continue;
             }
+            "--json" => {
+                json_output = true;
+                i += 1;
+                continue;
+            }
             "-h" | "--help" => {
                 println!(
-                    "Usage: hookwall doctor [--config <path>] [--audit-log <path>]\n\
-                     Verifies agent hook installations, policy validity, SHA-256 audit chain integrity, and hot-path latency."
+                    "Usage: hookwall doctor [--config <path>] [--audit-log <path>] [--json]\n\
+                     Verifies agent hook installations (managed + Windsurf/Cline/Gemini CLI probes), policy validity, workspace profiles, SHA-256 audit chain integrity, optional loopback ONNX sidecar health, and hot-path latency."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -517,95 +529,128 @@ fn run_doctor(args: &[String]) -> ExitCode {
     };
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
-    println!("hookwall doctor — v{VERSION} (#![forbid(unsafe_code)])");
-    println!("========================================================================");
+    // 1. Collect 6 managed adapters + read-only probes for Windsurf / Cline / Gemini CLI.
+    let mut agents: Vec<AgentHookStatus> = all_adapters()
+        .into_iter()
+        .map(|adapter| AgentHookStatus {
+            name: adapter.display_name().to_string(),
+            detected: adapter.detect_installed(&home, &cwd),
+            hooked: adapter.is_wired(&home, &cwd),
+            managed: true,
+            config_path: adapter.config_path(&home, &cwd).display().to_string(),
+        })
+        .collect();
+    agents.extend(probe_extra_agents(&home, &cwd));
 
-    // 1. Agent hook wiring table.
-    println!("Coding Agent Hooks:");
-    for adapter in all_adapters() {
-        let detected = adapter.detect_installed(&home, &cwd);
-        let wired = adapter.is_wired(&home, &cwd);
-        let cfg = adapter.config_path(&home, &cwd);
-        println!(
-            "  {:<13} | detected: {:<3} | hooked: {:<3} | {}",
-            adapter.display_name(),
-            if detected { "yes" } else { "no" },
-            if wired { "yes" } else { "no" },
-            cfg.display()
-        );
-    }
-
-    // 2. Policy configuration status.
-    println!("\nPolicy Config:");
-    let cfg_path = config_override.or_else(PolicyConfig::default_config_path);
+    // 2. Policy configuration syntax & semantic validation.
     let mut healthy = true;
-    match cfg_path.as_deref() {
-        Some(path) => match PolicyConfig::load_from_path(path) {
+    let cfg_path = config_override.or_else(PolicyConfig::default_config_path);
+    let mut loaded_policy = PolicyConfig::default();
+    let policy_status = match cfg_path.as_deref() {
+        Some(path) => match PolicyConfig::load_from_path(path).and_then(|p| {
+            p.validate()?;
+            Ok(p)
+        }) {
             Ok(policy) => {
                 let state = if path.exists() {
                     "loaded"
                 } else {
                     "default (file not created yet)"
                 };
-                println!("  Path     : {} ({state})", path.display());
-                println!(
-                    "  Mode     : {} | fail_open: {} | min_block: {}",
-                    if policy.enforce { "enforce" } else { "audit" },
-                    policy.fail_open,
-                    policy.min_block_severity.as_str()
-                );
-                println!(
-                    "  Allowlist: {} path(s), {} domain(s), {} rule(s), {} package(s)",
-                    policy.allowlist.paths.len(),
-                    policy.allowlist.domains.len(),
-                    policy.allowlist.rules.len(),
-                    policy.allowlist.packages.len()
-                );
-                println!(
-                    "  Semantic : {} (model: {}, endpoint: {})",
-                    if policy.semantic.enabled {
-                        "enabled"
-                    } else {
-                        "disabled"
-                    },
-                    policy.semantic.model_id,
-                    policy.semantic.endpoint
-                );
+                let status = PolicyDoctorStatus {
+                    path: path.display().to_string(),
+                    state: state.to_string(),
+                    valid: true,
+                    error: None,
+                    mode: if policy.enforce { "enforce" } else { "audit" }.to_string(),
+                    fail_open: policy.fail_open,
+                    min_block_severity: policy.min_block_severity.as_str().to_string(),
+                    allowlist_paths: policy.allowlist.paths.len(),
+                    allowlist_domains: policy.allowlist.domains.len(),
+                    allowlist_rules: policy.allowlist.rules.len(),
+                    allowlist_packages: policy.allowlist.packages.len(),
+                    workspace_profiles: policy.workspace_profiles.keys().cloned().collect(),
+                };
+                loaded_policy = policy;
+                status
             }
             Err(err) => {
                 healthy = false;
-                println!("  Path     : {} (ERROR: {err})", path.display());
+                PolicyDoctorStatus {
+                    path: path.display().to_string(),
+                    state: "error".to_string(),
+                    valid: false,
+                    error: Some(err),
+                    mode: "unknown".to_string(),
+                    fail_open: false,
+                    min_block_severity: "unknown".to_string(),
+                    allowlist_paths: 0,
+                    allowlist_domains: 0,
+                    allowlist_rules: 0,
+                    allowlist_packages: 0,
+                    workspace_profiles: Vec::new(),
+                }
             }
         },
-        None => println!("  Path     : <unavailable>"),
-    }
+        None => PolicyDoctorStatus {
+            path: "<unavailable>".to_string(),
+            state: "unavailable".to_string(),
+            valid: true,
+            error: None,
+            mode: "enforce".to_string(),
+            fail_open: false,
+            min_block_severity: "high".to_string(),
+            allowlist_paths: 0,
+            allowlist_domains: 0,
+            allowlist_rules: 0,
+            allowlist_packages: 0,
+            workspace_profiles: Vec::new(),
+        },
+    };
 
     // 3. SHA-256 tamper-evident audit chain verification.
-    println!("\nAudit Log Integrity (SHA-256 Hash Chain):");
     let audit_path = audit_override.or_else(PolicyConfig::default_audit_path);
-    match audit_path.as_deref() {
+    let audit_status = match audit_path.as_deref() {
         Some(path) => match verify_audit_chain(path) {
             Ok(res) => {
                 if !res.valid {
                     healthy = false;
                 }
-                println!("  Path     : {}", path.display());
-                println!(
-                    "  Status   : {} — {}",
-                    if res.valid { "OK" } else { "TAMPERED" },
-                    res.detail
-                );
+                AuditDoctorStatus {
+                    path: path.display().to_string(),
+                    valid: res.valid,
+                    total_records: res.total_records,
+                    broken_at_seq: res.broken_at_seq,
+                    detail: res.detail,
+                }
             }
             Err(err) => {
                 healthy = false;
-                println!("  Path     : {} (ERROR: {err})", path.display());
+                AuditDoctorStatus {
+                    path: path.display().to_string(),
+                    valid: false,
+                    total_records: 0,
+                    broken_at_seq: None,
+                    detail: err,
+                }
             }
         },
-        None => println!("  Path     : <unavailable>"),
+        None => AuditDoctorStatus {
+            path: "<unavailable>".to_string(),
+            valid: true,
+            total_records: 0,
+            broken_at_seq: None,
+            detail: "audit path unavailable".to_string(),
+        },
+    };
+
+    // 4. Optional loopback ONNX semantic sidecar connectivity check.
+    let sidecar = probe_sidecar(&loaded_policy.semantic);
+    if loaded_policy.semantic.enabled && !sidecar.loopback_valid {
+        healthy = false;
     }
 
-    // 4. In-process deterministic engine & cold-start CLI latency benchmark.
-    println!("\nLatency Diagnostics (Target: <1ms local / <5ms end-to-end):");
+    // 5. In-process deterministic engine & cold-start CLI latency benchmark.
     let sample_event = HookEvent {
         agent: SourceAgent::ClaudeCode,
         phase: Phase::PreTool,
@@ -615,26 +660,37 @@ fn run_doctor(args: &[String]) -> ExitCode {
         content: Some("# Normal docs\n团队协作：👨‍👩‍👧‍👦 OK\n".to_string()),
         ..Default::default()
     };
-    let policy = PolicyConfig::default();
-    let opts = InspectOptions::from_policy(&sample_event, &policy, true);
-    let _ = inspect_event_with_policy(&sample_event, &opts, &policy);
+    let bench_policy = PolicyConfig::default();
+    let opts = InspectOptions::from_policy(&sample_event, &bench_policy, true);
+    let _ = inspect_event_with_policy(&sample_event, &opts, &bench_policy);
     let iters = 100u32;
     let started = Instant::now();
     for _ in 0..iters {
-        let _ = inspect_event_with_policy(&sample_event, &opts, &policy);
+        let _ = inspect_event_with_policy(&sample_event, &opts, &bench_policy);
     }
     let avg_us = started.elapsed().as_micros() as f64 / f64::from(iters);
-    println!(
-        "  Local Engine : {:.1} us avg ({:.3} ms over {iters} runs)",
-        avg_us,
-        avg_us / 1000.0
-    );
+    let cli_pipe_min_ms = measure_guard_subprocess_ms();
 
-    if let Some(proc_ms) = measure_guard_subprocess_ms() {
-        println!(
-            "  CLI Pipe E2E : {:.2} ms (min of 3 cold-start runs)",
-            proc_ms
-        );
+    let report = DoctorReport {
+        version: VERSION.to_string(),
+        healthy,
+        agents,
+        policy: policy_status,
+        audit: audit_status,
+        sidecar,
+        benchmark: BenchmarkDoctorStatus {
+            iterations: iters,
+            local_engine_avg_us: avg_us,
+            cli_pipe_min_ms,
+        },
+    };
+
+    if json_output {
+        if let Ok(serialized) = serde_json::to_string_pretty(&report) {
+            println!("{serialized}");
+        }
+    } else {
+        print!("{}", render_doctor_report(&report, color_enabled()));
     }
 
     if healthy {
@@ -1243,7 +1299,7 @@ fn print_usage() {
            mcp-proxy  Transparent stdio MCP firewall proxy (Tool Poisoning & Rug Pull guard)\n  \
            guard      Evaluate a hook JSON event from stdin (exit 0 allow / exit 2 block)\n  \
            scan       Scan a directory or file for hidden Unicode payloads and unsafe configs\n  \
-           doctor     Verify hook installations, policy, SHA-256 audit chain, and hot-path latency\n  \
+           doctor     Health check hooks (incl. Windsurf/Cline/Gemini), policy, audit chain & sidecar (--json)\n  \
            version    Print hookwall version\n"
     );
 }

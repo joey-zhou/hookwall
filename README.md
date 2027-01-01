@@ -64,7 +64,8 @@ Modern autonomous coding agents read untrusted repositories, install packages, a
 | **Hidden Markdown Comments & Image Exfil** | Prompt-override or shell commands hidden inside `<!-- ... -->` HTML comments, or auto-fetched `![...](https://.../?data=)` image/link query sinks carrying stolen secrets. | Deterministically inspects Markdown (skipping fenced/inline code blocks and keeping `TODO`/`prettier-ignore`/`eslint-disable`/`slide` at 0 FP), reporting exact 1-based line numbers in hooks, `scan`, GitHub annotations, and SARIF 2.1.0. |
 | **ChainDrop / Config Persistence Worms** | Untrusted prompts trick the agent into modifying `.claude/settings.json`, `.cursor/`, `.git/hooks/`, `~/.bashrc`, or `~/.hookwall/config.toml` to gain persistent RCE. | Normalizes `~`, `..` traversals, and symlinks; enforces write protection on agent configs, shell RC profiles, Git hooks, and hookwall's own policy/audit log. |
 | **Slopsquatting & Malicious Packages** | Agents hallucinate non-existent package names or typos that attackers register on npm / PyPI / crates.io days earlier. | Intercepts `npm`/`pnpm`/`yarn`/`bun`, `pip`/`uv`/`poetry`/`pdm`, and `cargo` installs; flags Damerau-Levenshtein distance-1 typosquats offline and checks package age (`<14d`) with `<=800ms` timeout and 24h local cache. |
-| **Secret & Git Remote/Push Exfiltration** | Poisoned tool outputs coax the agent into reading `~/.ssh/id_*`, `~/.aws/credentials`, `.env`, piping tokens via `curl`/`nc`/`base64`/`bash -c`, adding a rogue `git remote`, or pushing straight to an external URL. | Protects secret reads (exempting `.env.example` and `.pub` keys), analyzes shell AST/pipelines, and blocks non-`origin` external `git remote add/set-url` & direct URL `git push` while allowing daily `git push`, `git push origin main`, and `git remote -v`. |
+| **Secret, Cross-Workspace & Git Exfiltration** | Poisoned tool outputs coax the agent into reading `~/.ssh/id_*`, `~/.aws/credentials`, `.env`, crossing into another repo's credentials, piping tokens via `curl`/`nc`/`base64`/`bash -c`, adding a rogue `git remote`, or pushing straight to an external URL. | Protects secret reads (exempting `.env.example` and `.pub` keys), enforces optional `[workspace_profiles]` credential domain isolation, analyzes shell AST/pipelines, and blocks non-`origin` external `git remote add/set-url` & direct URL `git push` while allowing daily `git push`, `git push origin main`, and `git remote -v`. |
+| **Compound & Implicit Destructive Shell Ops** | Chained or piped deletes bypass naive prefix checks (`cd .. && rm -rf *`, `cd /c/Windows && rm -rf System32`, `find . -delete`, `xargs rm -rf`, PowerShell `Remove-Item -Recurse -Force`). | Tracks `effective_cwd` across `cd`/`pushd`/`popd`/`Set-Location`, normalizes Git Bash/Cygwin/WSL drive mounts (`/c/...`, `/cygdrive/c/...`, `/mnt/c/...`) and Windows backslashes, and blocks implicit/broad recursive deletes while keeping `rm -rf ./dist`, `cargo clean`, and narrowed `find` commands at 0 FP. |
 | **MCP Tool Poisoning & Rug Pulls** | Malicious stdio MCP servers hide instructions inside `tools/list` descriptions/schemas or silently mutate an already-approved tool schema after install. | `hookwall mcp-proxy -- <server>` transparently proxies JSON-RPC 2.0, quarantines poisoned tools, pins SHA-256 tool schemas (`~/.hookwall/mcp_pins.json`) to block Rug Pulls, and guards `tools/call` & responses. |
 
 ---
@@ -111,8 +112,10 @@ hookwall scan ./some-untrusted-repo
 hookwall scan . --format github   # GitHub Actions PR annotations
 hookwall scan . --format sarif    # SARIF 2.1.0 for GitHub Code Scanning
 
-# Verify hook status, TOML policy, SHA-256 audit hash chain, and hot-path latency
+# Verify hook status (6 managed + Windsurf/Cline/Gemini CLI probes), policy, workspace profiles,
+# SHA-256 audit hash chain, optional loopback ONNX sidecar health, and hot-path latency
 hookwall doctor
+hookwall doctor --json
 
 # Allowlist a trusted path, domain, rule, or package from your own terminal (auto .bak backup)
 hookwall allow --path .env.test --domain api.internal.local
@@ -157,7 +160,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: joey-zhou/hookwall@v0.3.0
+      - uses: joey-zhou/hookwall@v0.4.0
         with:
           path: "."
           format: github   # or `sarif` (writes hookwall.sarif for upload-sarif)
@@ -180,6 +183,24 @@ Measured with `cargo build --release` (`lto = true`, `strip = true`, `opt-level 
 
 ---
 
+## Multi-Workspace Credential Isolation (`[workspace_profiles]`)
+
+Bind project roots to independent credential domains in `~/.hookwall/config.toml` (or `--config <path>`) so an agent running in workspace A cannot read workspace B or global `~/.aws` / `~/.npmrc` / `~/.ssh` credentials (not even via `cd ../project-b && cat credentials.json` or global `[allowlist].paths`):
+
+```toml
+[workspace_profiles.work_a]
+root = "~/work/project-a"
+allowed_credentials = ["~/work/project-a/.env.dev", "~/.aws-profiles/work-a/**"]
+allow_domains = ["*.work-a.internal"]
+isolate_global_credentials = true
+
+[workspace_profiles.work_b]
+root = "~/work/project-b"
+allowed_credentials = ["~/.aws-profiles/work-b/**"]
+```
+
+---
+
 ## Optional Local ONNX Semantic Guardrail
 
 `hookwall` ships with **zero ML runtime dependencies** so the core binary stays under `2MB`. If you also want secondary natural-language indirect prompt-injection scoring on untrusted tool outputs, enable the loopback-only HTTP/JSON sidecar in `~/.hookwall/config.toml` paired with the Apache-2.0 bilingual guardrail [`zzq980308/shield-onnx-bi`](https://huggingface.co/zzq980308/shield-onnx-bi) (`16ms` pure-CPU, `1.28%` hard-benign DevOps FPR) or any compatible local ONNX classifier:
@@ -197,13 +218,14 @@ Start the included loopback sidecar (`examples/shield_sidecar.py`) or see [docs/
 
 ---
 
-## Capabilities (v0.3.0)
+## Capabilities (v0.4.0)
 
 - [x] **Memory-Safe Static Binary**: Rust (`edition = "2021"`, `#![forbid(unsafe_code)]`) with size-optimized release profile (`1.92 MB`, zero `tokio`/`openssl`)
-- [x] **Deterministic `<1ms` Inspection Core**: Unicode Tag (`U+E0000`) decoder, BiDi/VS/ZWSP detector, Markdown hidden comment & image/link exfil detector, ChainDrop path guard, shell & `git remote`/`git push` exfil analyzer, Slopsquatting package verifier, and `hookwall scan`
+- [x] **Deterministic `<1ms` Inspection Core**: Unicode Tag (`U+E0000`) decoder, BiDi/VS/ZWSP detector, Markdown hidden comment & image/link exfil detector, ChainDrop path guard, compound shell destructive guard (`cd` tracking, `find -delete`, `xargs rm -rf`, PowerShell `Remove-Item -Recurse -Force`, Git Bash Windows mount normalization), `git remote`/`git push` exfil analyzer, Slopsquatting package verifier, and `hookwall scan`
+- [x] **Multi-Workspace Credential Isolation**: `[workspace_profiles]` in `config.toml` prevents cross-workspace and global `~/.aws`/`~/.npmrc`/`~/.ssh` leaks across both file tools and chained shell commands
 - [x] **CI / GitHub Actions PR Protection**: Composite `action.yml` with SHA-256 verification, `hookwall scan --format github` inline annotations, and `--format sarif` (SARIF 2.1.0) Code Scanning output
 - [x] **Transparent Stdio MCP Firewall (`hookwall mcp-proxy`)**: Zero-`tokio` JSON-RPC 2.0 proxy blocking MCP Tool Poisoning, SHA-256 pinned schema Rug Pulls, unsafe `tools/call` arguments, and poisoned tool/resource responses
-- [x] **6-Agent Auto-Wiring, Self-Tamper-Proof `allow` & `audit`**: `hookwall init` / `uninstall` / `allow` / `audit` / `doctor` with `.bak` backups across Claude Code, OpenCode, Cursor, OpenClaw, Codex, and Hermes + `~/.hookwall/config.toml` + SHA-256 hash-chained `audit.jsonl` + high-contrast terminal threat decode UI
+- [x] **6-Agent Auto-Wiring, Colorized `doctor --json`, `allow` & `audit`**: `hookwall init` / `uninstall` / `allow` / `audit` / `doctor [--json]` (with read-only Windsurf/Cline/Gemini CLI probes & loopback sidecar `/health` check) with `.bak` backups across Claude Code, OpenCode, Cursor, OpenClaw, Codex, and Hermes + SHA-256 hash-chained `audit.jsonl` + high-contrast terminal threat decode UI
 - [x] **Demo Range, Cross-Platform Release & Semantic Sidecar**: Harmless demo poisoned repo (`examples/demo-poisoned-repo/`), 4-target static release workflows + `install.sh` / `install.ps1` / Scoop manifest, and loopback-only ONNX semantic guardrail interface (`zzq980308/shield-onnx-bi`) with clear missing-model/401 setup guidance
 
 ---

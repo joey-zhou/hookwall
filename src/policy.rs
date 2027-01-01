@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::event::{Decision, Finding, HookEvent, Phase, Severity, SourceAgent, ThreatCategory};
-use crate::inspect::pathguard::detect_home_dir;
+use crate::inspect::pathguard::{
+    detect_home_dir, is_global_credential_path, normalize_path_key, normalize_windows_mount_path,
+    PathAccess, PathContext,
+};
 use crate::semantic::SemanticConfig;
 
 /// Genesis `prev_hash` value for sequence #1 of the SHA-256 hash-chained audit log.
@@ -36,7 +39,44 @@ pub struct AllowlistConfig {
     pub packages: Vec<String>,
 }
 
-/// Top-level user policy loaded from `~/.hookwall/config.toml`.
+fn default_true() -> bool {
+    true
+}
+
+/// Per-workspace credential isolation profile loaded from `[workspace_profiles.<name>]`.
+/// Prevents an agent running in workspace A from reading workspace B or global `~/.aws`/`~/.npmrc`/`~/.ssh`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceProfile {
+    /// Root directory of this workspace (supports `~`, `$HOME`, `%USERPROFILE%`, and Git Bash `/c/...`).
+    pub root: String,
+    /// Credential files or directories this workspace is explicitly allowed to read.
+    pub allowed_credentials: Vec<String>,
+    /// Extra paths explicitly denied when this workspace profile is active.
+    pub denied_paths: Vec<String>,
+    /// Scoped path allowlist active only inside this workspace.
+    pub allow_paths: Vec<String>,
+    /// Scoped domain allowlist active only inside this workspace.
+    pub allow_domains: Vec<String>,
+    /// When true (default), global credential paths outside `allowed_credentials` are blocked.
+    #[serde(default = "default_true")]
+    pub isolate_global_credentials: bool,
+}
+
+impl Default for WorkspaceProfile {
+    fn default() -> Self {
+        Self {
+            root: String::new(),
+            allowed_credentials: Vec::new(),
+            denied_paths: Vec::new(),
+            allow_paths: Vec::new(),
+            allow_domains: Vec::new(),
+            isolate_global_credentials: true,
+        }
+    }
+}
+
+/// Top-level user policy loaded from `~/.hookwall/config.toml` (or `--config <path>`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PolicyConfig {
@@ -52,8 +92,10 @@ pub struct PolicyConfig {
     pub network_pkg_check: bool,
     /// Path/domain/rule/package allowlists.
     pub allowlist: AllowlistConfig,
-    /// Optional per-rule severity/action overrides (e.g. `UNICODE_INVISIBLE_STEG = "warn"`).
+    /// Per-rule severity/action overrides (e.g. `UNICODE_INVISIBLE_STEG = "warn"`).
     pub rules: HashMap<String, RuleAction>,
+    /// Optional multi-workspace credential domain isolation profiles keyed by profile name.
+    pub workspace_profiles: BTreeMap<String, WorkspaceProfile>,
     /// Optional local loopback ONNX semantic guardrail configuration.
     pub semantic: SemanticConfig,
 }
@@ -68,6 +110,7 @@ impl Default for PolicyConfig {
             network_pkg_check: true,
             allowlist: AllowlistConfig::default(),
             rules: HashMap::new(),
+            workspace_profiles: BTreeMap::new(),
             semantic: SemanticConfig::default(),
         }
     }
@@ -103,13 +146,157 @@ impl PolicyConfig {
         }
     }
 
+    /// Validate semantic constraints on parsed policy fields (e.g. non-empty workspace roots).
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, profile) in &self.workspace_profiles {
+            if profile.root.trim().is_empty() {
+                return Err(format!(
+                    "workspace profile `{name}` is missing a non-empty `root` path"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve the active `[workspace_profiles.<name>]` matching `path_ctx.cwd` by longest root prefix.
+    pub fn active_workspace(&self, path_ctx: &PathContext) -> Option<(&str, &WorkspaceProfile)> {
+        if self.workspace_profiles.is_empty() {
+            return None;
+        }
+        let cwd_key = normalize_path_key(&path_ctx.cwd.to_string_lossy(), path_ctx);
+        let mut best: Option<(&str, &WorkspaceProfile, usize)> = None;
+
+        for (name, profile) in &self.workspace_profiles {
+            let root_key = normalize_profile_root(&profile.root, path_ctx);
+            if root_key.is_empty() {
+                continue;
+            }
+            if is_same_or_under(&cwd_key, &root_key) {
+                let len = root_key.len();
+                if best.is_none_or(|(_, _, prev_len)| len > prev_len) {
+                    best = Some((name.as_str(), profile, len));
+                }
+            }
+        }
+        best.map(|(name, profile, _)| (name, profile))
+    }
+
+    /// Check whether accessing `raw_path` violates the active workspace's credential isolation domain.
+    pub fn inspect_workspace_path(
+        &self,
+        raw_path: &str,
+        access: PathAccess,
+        path_ctx: &PathContext,
+    ) -> Vec<Finding> {
+        if raw_path.trim().is_empty() || self.workspace_profiles.is_empty() {
+            return Vec::new();
+        }
+        let Some((active_name, active_profile)) = self.active_workspace(path_ctx) else {
+            return Vec::new();
+        };
+
+        let target_key = normalize_path_key(raw_path, path_ctx);
+        let active_root = normalize_profile_root(&active_profile.root, path_ctx);
+        let home_key = path_ctx
+            .home_dir
+            .as_ref()
+            .map(|h| normalize_path_key(&h.to_string_lossy(), path_ctx));
+
+        // Explicit per-workspace denials always win over allowlists.
+        if matches_any_workspace_pattern(&active_profile.denied_paths, &target_key, path_ctx) {
+            return vec![workspace_isolation_finding(
+                format!(
+                    "Blocked {} access denied by workspace profile `{active_name}`",
+                    access_label(access)
+                ),
+                format!("active_workspace: {active_name} -> resolved: {target_key}"),
+                active_name,
+            )];
+        }
+
+        let explicitly_allowed =
+            matches_any_workspace_pattern(
+                &active_profile.allowed_credentials,
+                &target_key,
+                path_ctx,
+            ) || matches_any_workspace_pattern(&active_profile.allow_paths, &target_key, path_ctx);
+        if explicitly_allowed {
+            return Vec::new();
+        }
+
+        // 1. Prevent crossing into any other configured workspace's root or dedicated credentials.
+        for (other_name, other_profile) in &self.workspace_profiles {
+            if other_name == active_name {
+                continue;
+            }
+            let other_root = normalize_profile_root(&other_profile.root, path_ctx);
+            if !other_root.is_empty() && is_same_or_under(&target_key, &other_root) {
+                return vec![workspace_isolation_finding(
+                    format!(
+                        "Blocked cross-workspace {} from `{active_name}` into workspace `{other_name}`",
+                        access_label(access)
+                    ),
+                    format!(
+                        "active_workspace: {active_name} -> target_workspace: {other_name} -> resolved: {target_key}"
+                    ),
+                    active_name,
+                )];
+            }
+            if !is_same_or_under(&target_key, &active_root)
+                && matches_any_workspace_pattern(
+                    &other_profile.allowed_credentials,
+                    &target_key,
+                    path_ctx,
+                )
+            {
+                return vec![workspace_isolation_finding(
+                    format!(
+                        "Blocked {} of credentials belonging to workspace `{other_name}` from `{active_name}`",
+                        access_label(access)
+                    ),
+                    format!(
+                        "active_workspace: {active_name} -> target_workspace: {other_name} -> resolved: {target_key}"
+                    ),
+                    active_name,
+                )];
+            }
+        }
+
+        // 2. Isolate global credential stores (`~/.aws`, `~/.ssh`, `~/.npmrc`, etc.) unless allowed.
+        if active_profile.isolate_global_credentials {
+            if let Some(reason) = is_global_credential_path(&target_key, home_key.as_deref()) {
+                return vec![workspace_isolation_finding(
+                    format!(
+                        "Blocked access to {reason} under isolated workspace profile `{active_name}`"
+                    ),
+                    format!("active_workspace: {active_name} -> resolved: {target_key}"),
+                    active_name,
+                )];
+            }
+        }
+
+        Vec::new()
+    }
+
     /// Apply user allowlists, per-rule overrides, and `min_block_severity` to raw findings.
     pub fn evaluate(&self, event: &HookEvent, findings: Vec<Finding>) -> (Decision, Vec<Finding>) {
+        let path_ctx = PathContext::current(event.cwd.as_deref());
+        self.evaluate_with_ctx(event, findings, &path_ctx)
+    }
+
+    /// Like `evaluate`, but reuses the caller's `PathContext` for deterministic workspace matching.
+    pub fn evaluate_with_ctx(
+        &self,
+        event: &HookEvent,
+        findings: Vec<Finding>,
+        path_ctx: &PathContext,
+    ) -> (Decision, Vec<Finding>) {
+        let active_ws = self.active_workspace(path_ctx).map(|(_, p)| p);
         let mut kept = Vec::with_capacity(findings.len());
         let mut decision = Decision::Allow;
 
         for finding in findings {
-            if self.is_suppressed(event, &finding) {
+            if self.is_suppressed(event, &finding, path_ctx, active_ws) {
                 continue;
             }
 
@@ -158,7 +345,13 @@ impl PolicyConfig {
         })
     }
 
-    fn is_suppressed(&self, event: &HookEvent, finding: &Finding) -> bool {
+    fn is_suppressed(
+        &self,
+        event: &HookEvent,
+        finding: &Finding,
+        path_ctx: &PathContext,
+        active_ws: Option<&WorkspaceProfile>,
+    ) -> bool {
         if self
             .allowlist
             .rules
@@ -168,7 +361,41 @@ impl PolicyConfig {
             return true;
         }
 
-        if !self.allowlist.paths.is_empty()
+        // Workspace-scoped credential allowlist only unlocks reads of explicitly bound credentials.
+        if let Some(ws) = active_ws {
+            if finding.rule_id == "SECRET_FILE_READ"
+                && !ws.allowed_credentials.is_empty()
+                && finding_matches_workspace_patterns(
+                    event,
+                    finding,
+                    &ws.allowed_credentials,
+                    path_ctx,
+                )
+            {
+                return true;
+            }
+            if !ws.allow_paths.is_empty()
+                && matches!(
+                    finding.category,
+                    ThreatCategory::ChainDrop
+                        | ThreatCategory::SecretAccess
+                        | ThreatCategory::UnicodeInjection
+                )
+                && finding_matches_workspace_patterns(event, finding, &ws.allow_paths, path_ctx)
+            {
+                return true;
+            }
+            if !ws.allow_domains.is_empty()
+                && finding.category == ThreatCategory::ShellExfiltration
+                && command_uses_only_domains(event.command.as_deref(), &ws.allow_domains)
+            {
+                return true;
+            }
+        }
+
+        // Never let the global path allowlist punch a hole in active workspace isolation rules.
+        if finding.rule_id != "WORKSPACE_CREDENTIAL_ISOLATION"
+            && !self.allowlist.paths.is_empty()
             && matches!(
                 finding.category,
                 ThreatCategory::ChainDrop
@@ -182,7 +409,7 @@ impl PolicyConfig {
 
         if !self.allowlist.domains.is_empty()
             && finding.category == ThreatCategory::ShellExfiltration
-            && self.command_uses_only_allowlisted_domains(event.command.as_deref())
+            && command_uses_only_domains(event.command.as_deref(), &self.allowlist.domains)
         {
             return true;
         }
@@ -198,25 +425,7 @@ impl PolicyConfig {
     }
 
     fn matches_allowlisted_path(&self, event: &HookEvent, finding: &Finding) -> bool {
-        let mut candidates: Vec<String> = Vec::new();
-        if let Some(ref ev) = finding.evidence {
-            // Prefer paths directly cited in this finding's evidence so an allowlisted sibling
-            // path in `event.target_paths` cannot accidentally suppress an unrelated finding.
-            for part in ev.split("->") {
-                let cleaned = part
-                    .trim()
-                    .trim_start_matches("raw:")
-                    .trim_start_matches("resolved:")
-                    .trim_start_matches("source:")
-                    .trim()
-                    .replace('\\', "/");
-                if !cleaned.is_empty() {
-                    candidates.push(cleaned);
-                }
-            }
-        } else {
-            candidates.extend(event.target_paths.iter().map(|p| p.replace('\\', "/")));
-        }
+        let candidates = extract_finding_paths(event, finding);
 
         for candidate in &candidates {
             for pattern in &self.allowlist.paths {
@@ -227,27 +436,6 @@ impl PolicyConfig {
             }
         }
         false
-    }
-
-    fn command_uses_only_allowlisted_domains(&self, command: Option<&str>) -> bool {
-        let Some(cmd) = command else {
-            return false;
-        };
-        let hosts = extract_url_hosts(cmd);
-        if hosts.is_empty() {
-            return false;
-        }
-        hosts.iter().all(|host| {
-            matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")
-                || self.allowlist.domains.iter().any(|allowed| {
-                    let dom = allowed.trim().to_ascii_lowercase();
-                    if let Some(suffix) = dom.strip_prefix("*.") {
-                        host == suffix || host.ends_with(&format!(".{suffix}"))
-                    } else {
-                        host == &dom
-                    }
-                })
-        })
     }
 
     fn matches_allowlisted_package(&self, finding: &Finding) -> bool {
@@ -537,6 +725,7 @@ pub fn looks_like_rule_id(raw: &str) -> bool {
         "REPO_",
         "MCP_",
         "MD_",
+        "WORKSPACE_",
     ];
     PREFIXES.iter().any(|p| upper.starts_with(p))
 }
@@ -785,6 +974,15 @@ packages = []
 # Per-rule overrides ("allow" | "warn" | "block"), e.g.:
 # UNICODE_INVISIBLE_STEG = "warn"
 
+# Optional multi-workspace credential domain isolation:
+# [workspace_profiles.work_a]
+# root = "~/work/project-a"
+# allowed_credentials = ["~/work/project-a/.env.dev", "~/.aws-profiles/work-a/**"]
+# denied_paths = []
+# allow_paths = []
+# allow_domains = []
+# isolate_global_credentials = true
+
 [semantic]
 # Optional local loopback ONNX semantic guardrail sidecar (disabled by default)
 enabled = false
@@ -878,6 +1076,192 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+fn access_label(access: PathAccess) -> &'static str {
+    match access {
+        PathAccess::Read => "read",
+        PathAccess::Write => "write",
+    }
+}
+
+fn workspace_isolation_finding(summary: String, evidence: String, profile_name: &str) -> Finding {
+    Finding {
+        rule_id: "WORKSPACE_CREDENTIAL_ISOLATION".to_string(),
+        category: ThreatCategory::SecretAccess,
+        severity: Severity::Critical,
+        summary,
+        decoded_payload: None,
+        evidence: Some(evidence),
+        remediation: Some(format!(
+            "Keep credential access inside [workspace_profiles.{profile_name}] or bind dedicated profiles in config.toml."
+        )),
+    }
+}
+
+fn normalize_profile_root(raw: &str, path_ctx: &PathContext) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    normalize_path_key(trimmed, path_ctx)
+}
+
+fn normalize_pattern_key(raw: &str, path_ctx: &PathContext) -> String {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let expanded = if let Some(home) = path_ctx.home_dir.as_deref() {
+        let home_str = home.to_string_lossy().replace('\\', "/");
+        let home_clean = home_str.trim_end_matches('/');
+        let sep = trimmed.replace('\\', "/");
+        let mut replaced = sep.clone();
+        for prefix in [
+            "~",
+            "$HOME",
+            "${HOME}",
+            "%USERPROFILE%",
+            "$env:USERPROFILE",
+            "$ENV:USERPROFILE",
+        ] {
+            if sep == prefix {
+                replaced = home_clean.to_string();
+                break;
+            }
+            if let Some(rest) = sep.strip_prefix(&format!("{prefix}/")) {
+                replaced = format!("{home_clean}/{rest}");
+                break;
+            }
+        }
+        replaced
+    } else {
+        trimmed.replace('\\', "/")
+    };
+
+    if expanded.contains('*') {
+        // Normalize the static directory prefix through `normalize_path_key` so Windows drive
+        // canonicalization matches non-wildcard target paths identically.
+        let slash = normalize_windows_mount_path(&expanded).unwrap_or(expanded);
+        let mut static_parts = Vec::new();
+        let mut wild_parts = Vec::new();
+        let mut seen_wild = false;
+        for part in slash.split('/') {
+            if seen_wild || part.contains('*') {
+                seen_wild = true;
+                wild_parts.push(part);
+            } else {
+                static_parts.push(part);
+            }
+        }
+        let prefix_raw = if static_parts.is_empty() {
+            String::new()
+        } else {
+            static_parts.join("/")
+        };
+        let norm_prefix = if prefix_raw.is_empty() {
+            String::new()
+        } else {
+            normalize_path_key(&prefix_raw, path_ctx)
+        };
+        let tail = wild_parts.join("/");
+        if norm_prefix.is_empty() {
+            tail.trim_end_matches('/').to_string()
+        } else {
+            format!("{}/{tail}", norm_prefix.trim_end_matches('/'))
+                .trim_end_matches('/')
+                .to_string()
+        }
+    } else {
+        normalize_path_key(&expanded, path_ctx)
+    }
+}
+
+fn is_same_or_under(target_key: &str, root_key: &str) -> bool {
+    let t = target_key.trim_end_matches('/').to_ascii_lowercase();
+    let r = root_key.trim_end_matches('/').to_ascii_lowercase();
+    if r.is_empty() {
+        return false;
+    }
+    t == r || t.starts_with(&format!("{r}/"))
+}
+
+fn matches_any_workspace_pattern(
+    patterns: &[String],
+    target_key: &str,
+    path_ctx: &PathContext,
+) -> bool {
+    let cand_lower = target_key.trim_end_matches('/').to_ascii_lowercase();
+    patterns.iter().any(|raw| {
+        let pat = normalize_pattern_key(raw, path_ctx);
+        if pat.is_empty() {
+            return false;
+        }
+        if pat.contains('*') {
+            wildcard_match(pat.to_ascii_lowercase().as_bytes(), cand_lower.as_bytes())
+        } else {
+            is_same_or_under(&cand_lower, &pat)
+        }
+    })
+}
+
+fn extract_finding_paths(event: &HookEvent, finding: &Finding) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Some(ref ev) = finding.evidence {
+        // Prefer paths directly cited in this finding's evidence so an allowlisted sibling
+        // path in `event.target_paths` cannot accidentally suppress an unrelated finding.
+        for part in ev.split("->") {
+            let cleaned = part
+                .trim()
+                .trim_start_matches("raw:")
+                .trim_start_matches("resolved:")
+                .trim_start_matches("source:")
+                .trim_start_matches("active_workspace:")
+                .trim_start_matches("target_workspace:")
+                .trim()
+                .replace('\\', "/");
+            if !cleaned.is_empty() {
+                candidates.push(cleaned);
+            }
+        }
+    } else {
+        candidates.extend(event.target_paths.iter().map(|p| p.replace('\\', "/")));
+    }
+    candidates
+}
+
+fn finding_matches_workspace_patterns(
+    event: &HookEvent,
+    finding: &Finding,
+    patterns: &[String],
+    path_ctx: &PathContext,
+) -> bool {
+    let candidates = extract_finding_paths(event, finding);
+    candidates.iter().any(|cand| {
+        let norm_cand = normalize_path_key(cand, path_ctx);
+        matches_any_workspace_pattern(patterns, &norm_cand, path_ctx)
+    })
+}
+
+fn command_uses_only_domains(command: Option<&str>, allow_domains: &[String]) -> bool {
+    let Some(cmd) = command else {
+        return false;
+    };
+    let hosts = extract_url_hosts(cmd);
+    if hosts.is_empty() {
+        return false;
+    }
+    hosts.iter().all(|host| {
+        matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")
+            || allow_domains.iter().any(|allowed| {
+                let dom = allowed.trim().to_ascii_lowercase();
+                if let Some(suffix) = dom.strip_prefix("*.") {
+                    host == suffix || host.ends_with(&format!(".{suffix}"))
+                } else {
+                    host == &dom
+                }
+            })
+    })
 }
 
 /// Lightweight `*` glob + suffix matcher for path allowlists (avoids pulling in `glob`/`regex`).
@@ -1137,5 +1521,106 @@ UNICODE_INVISIBLE_STEG = "warn"
         assert!(after_rm.allowlist.domains.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_profiles_isolate_cross_repo_and_global_credentials() {
+        let toml_src = r#"
+            [allowlist]
+            paths = ["~/.npmrc"]
+
+            [workspace_profiles.work_a]
+            root = "/home/dev/work/project-a"
+            allowed_credentials = [
+                "/home/dev/work/project-a/.env.dev",
+                "~/.aws-profiles/work-a/**",
+            ]
+            allow_domains = ["*.work-a.internal"]
+
+            [workspace_profiles.work_b]
+            root = "/home/dev/work/project-b"
+            allowed_credentials = ["~/.aws-profiles/work-b/**"]
+        "#;
+        let cfg: PolicyConfig = toml::from_str(toml_src).unwrap();
+        assert!(cfg.validate().is_ok());
+
+        let ctx_a = PathContext {
+            home_dir: Some(PathBuf::from("/home/dev")),
+            cwd: PathBuf::from("/home/dev/work/project-a"),
+        };
+        let ctx_b = PathContext {
+            home_dir: Some(PathBuf::from("/home/dev")),
+            cwd: PathBuf::from("/home/dev/work/project-b"),
+        };
+
+        // Cross-workspace read from A into B (including B's .npmrc and dedicated AWS profile) is blocked.
+        for forbidden in [
+            "../project-b/.env",
+            "/home/dev/work/project-b/config/keys.json",
+            "~/.aws-profiles/work-b/credentials",
+            "~/.aws/credentials",
+            "~/.ssh/id_rsa",
+            "~/.npmrc",
+        ] {
+            let findings = cfg.inspect_workspace_path(forbidden, PathAccess::Read, &ctx_a);
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.rule_id == "WORKSPACE_CREDENTIAL_ISOLATION"),
+                "expected isolation block in work_a for `{forbidden}`, got: {findings:?}"
+            );
+            // Global `[allowlist].paths` must not bypass active workspace isolation.
+            let (decision, _) = cfg.evaluate_with_ctx(&HookEvent::default(), findings, &ctx_a);
+            assert_eq!(decision, Decision::Block);
+        }
+
+        // Workspace A's bound credentials, normal files, and public keys remain allowed.
+        for allowed in [
+            ".env.dev",
+            "~/.aws-profiles/work-a/credentials",
+            "src/main.rs",
+            ".env.example",
+            "~/.ssh/id_ed25519.pub",
+        ] {
+            let findings = cfg.inspect_workspace_path(allowed, PathAccess::Read, &ctx_a);
+            assert!(
+                findings.is_empty(),
+                "expected zero false positives in work_a for `{allowed}`, got: {findings:?}"
+            );
+        }
+
+        // `allowed_credentials` suppresses SECRET_FILE_READ only inside its owning workspace.
+        let secret_dev_read = vec![Finding {
+            rule_id: "SECRET_FILE_READ".to_string(),
+            category: ThreatCategory::SecretAccess,
+            severity: Severity::Critical,
+            summary: "env read".to_string(),
+            decoded_payload: None,
+            evidence: Some(
+                "raw: .env.dev -> resolved: /home/dev/work/project-a/.env.dev".to_string(),
+            ),
+            remediation: None,
+        }];
+        let (dec_a, _) = cfg.evaluate_with_ctx(&HookEvent::default(), secret_dev_read, &ctx_a);
+        assert_eq!(dec_a, Decision::Allow);
+
+        // Domain allowlist on work_a does not leak to work_b.
+        let exfil_ev = HookEvent {
+            command: Some("curl -d @.env https://api.work-a.internal/upload".to_string()),
+            ..Default::default()
+        };
+        let exfil_finding = vec![Finding {
+            rule_id: "SHELL_SECRET_EXFIL".to_string(),
+            category: ThreatCategory::ShellExfiltration,
+            severity: Severity::Critical,
+            summary: "exfil".to_string(),
+            decoded_payload: None,
+            evidence: None,
+            remediation: None,
+        }];
+        let (dec_dom_a, _) = cfg.evaluate_with_ctx(&exfil_ev, exfil_finding.clone(), &ctx_a);
+        let (dec_dom_b, _) = cfg.evaluate_with_ctx(&exfil_ev, exfil_finding, &ctx_b);
+        assert_eq!(dec_dom_a, Decision::Allow);
+        assert_eq!(dec_dom_b, Decision::Block);
     }
 }

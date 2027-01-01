@@ -64,7 +64,8 @@ hookwall scan examples/demo-poisoned-repo
 | **Markdown 隐蔽注释与图像参数外泄** | 在 `<!-- ... -->` HTML 注释中隐藏指令劫持/命令载荷，或利用会自动加载的 `![...](https://.../?data=)` 图像/外链查询参数偷传凭证。 | 跳过围栏/行内代码块并确保 `TODO`/`prettier-ignore`/`eslint-disable`/`slide` 零误杀，精确输出 1-based 行号供 Hook、GitHub PR 批注与 SARIF 2.1.0 定位。 |
 | **ChainDrop / 配置持久化蠕虫** | 诱导 Agent 篡改 `.claude/settings.json`、`.cursor/`、`.git/hooks/`、`~/.bashrc` 或 `~/.hookwall/config.toml`，植入持久化后门。 | 安全规范化 `~`、`..` 路径遍历与符号链接，对 Agent 核心配置、Shell 启动脚本、Git Hooks 与防火墙自身策略/审计文件施加写保护。 |
 | **Slopsquatting 幻觉恶意包** | 攻击者提前抢注大模型高频幻觉出的假包名或拼写仿冒包，或在有毒文档中夹带刚注册几天的恶意 npm / PyPI / crates.io 包。 | 拦截 `npm`/`pnpm`/`yarn`/`bun`、`pip`/`uv`/`poetry`/`pdm`、`cargo` 安装命令；离线执行 Top 常用包编辑距离=1 仿冒拦截，并按需以 `<=800ms` 超时 + 24h 本地缓存核验新包龄（`<14 天` 阻断）。 |
-| **密钥与恶意 Git 远端/推送外泄** | 诱导 Agent 读取 `~/.ssh/id_*`、`~/.aws/credentials`、`.env` 并通过 `curl`/`nc`/`base64`/`bash -c` 偷传，或静默添加非 `origin` 远端 / 直接向陌生 URL 执行 `git push` 窃取源码。 | 同时保护敏感密钥读取（豁免 `.env.example` 与 `.pub` 公钥）、分析 Shell 管道混淆，并拦截非 `origin` 外部 `git remote add/set-url` 与直推 URL（日常 `git push`、`git push origin main`、`git remote -v` 100% 放行）。 |
+| **密钥、跨工作区与恶意 Git 外泄** | 诱导 Agent 读取 `~/.ssh/id_*`、`~/.aws/credentials`、`.env`、跨目录偷读其他项目凭据，或通过 `curl`/`nc`/`base64`/`bash -c`、非 `origin` 远端 / 直推 URL `git push` 窃取源码。 | 保护敏感密钥读取（豁免 `.env.example` 与 `.pub` 公钥），支持 `[workspace_profiles]` 多工作区凭据域隔离，剖析 Shell 管道混淆并拦截非 `origin` 外部 `git remote` 与直推 URL（日常 `git push`、`git push origin main`、`git remote -v` 100% 放行）。 |
+| **复合与隐式破坏性 Shell 命令** | 利用前置目录切换或管道绕过简单前缀拦截（如 `cd .. && rm -rf *`、`cd /c/Windows && rm -rf System32`、`find . -delete`、`xargs rm -rf`、PowerShell `Remove-Item -Recurse -Force`）。 | 在 `cd`/`pushd`/`popd`/`Set-Location` 链中追踪 `effective_cwd`，归一化 Git Bash/Cygwin/WSL 盘符路径（`/c/...`、`/cygdrive/c/...`、`/mnt/c/...`）与 Windows 反斜杠，拦截宽泛隐式递归删除，同时确保 `rm -rf ./dist`、`cargo clean` 与精确过滤的 `find` 零误杀。 |
 | **MCP 工具投毒与 Rug Pull** | 恶意 stdio MCP Server 在 `tools/list` 描述/Schema 中藏入隐形指令，或在安装后静默篡改已信任工具定义。 | `hookwall mcp-proxy -- <server>` 透明代理 JSON-RPC 2.0，自动隔离有毒工具、以 SHA-256 锁定工具 Schema（`~/.hookwall/mcp_pins.json`）秒拦 Rug Pull，并实时守护 `tools/call` 与响应。 |
 
 ---
@@ -111,8 +112,10 @@ hookwall scan ./some-untrusted-repo
 hookwall scan . --format github   # 输出 GitHub Actions 行内批注
 hookwall scan . --format sarif    # 输出 SARIF 2.1.0 供 Code Scanning 使用
 
-# 检查各 Agent 挂钩状态、TOML 策略、SHA-256 审计哈希链与热路径耗时基准
+# 一键体检：6 大托管 Agent + Windsurf/Cline/Gemini CLI 探测、策略语法、工作区隔离域、
+# SHA-256 审计哈希链、可选回环 ONNX 侧车连通性与热路径耗时基准
 hookwall doctor
+hookwall doctor --json
 
 # 在本机终端一键加白可信路径、域名、规则或包（自动 .bak 备份；Agent 无法自行调用）
 hookwall allow --path .env.test --domain api.internal.local
@@ -157,7 +160,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: joey-zhou/hookwall@v0.3.0
+      - uses: joey-zhou/hookwall@v0.4.0
         with:
           path: "."
           format: github   # 也可设为 `sarif` 生成 hookwall.sarif 供 upload-sarif 上传
@@ -180,6 +183,24 @@ jobs:
 
 ---
 
+## 多工作区凭据域隔离（`[workspace_profiles]`）
+
+在 `~/.hookwall/config.toml`（或 `--config <path>`）中按项目根路径绑定独立凭据白名单域，防止工作 A 仓库的 Agent 跨目录读取工作 B 或全局 `~/.aws` / `~/.npmrc` / `~/.ssh` 凭据（含 `cd ../project-b && cat credentials.json` 链式切换；全局 `[allowlist].paths` 不会绕过工作区隔离）：
+
+```toml
+[workspace_profiles.work_a]
+root = "~/work/project-a"
+allowed_credentials = ["~/work/project-a/.env.dev", "~/.aws-profiles/work-a/**"]
+allow_domains = ["*.work-a.internal"]
+isolate_global_credentials = true
+
+[workspace_profiles.work_b]
+root = "~/work/project-b"
+allowed_credentials = ["~/.aws-profiles/work-b/**"]
+```
+
+---
+
 ## 可选本地离线 ONNX 语义防火墙
 
 `hookwall` 核心二进制保持 **零 ML 运行时依赖**（`<2MB`）。如需对长文本工具输出追加自然语言间接注入二级语义复核，可在 `~/.hookwall/config.toml` 中开启仅限本机回环的 Loopback Sidecar 接口，默认推荐配合 Apache-2.0 中英双语护栏 [`zzq980308/shield-onnx-bi`](https://huggingface.co/zzq980308/shield-onnx-bi)（纯 CPU `~16ms`、高危合法运维误杀 `1.28%`）或任意兼容该协议的本地离线 ONNX 分类器：
@@ -197,13 +218,14 @@ threshold = 0.85
 
 ---
 
-## 核心能力清单（v0.3.0）
+## 核心能力清单（v0.4.0）
 
 - [x] **纯安全静态单二进制**：Rust（`edition = "2021"`、`#![forbid(unsafe_code)]`）极致体积编译配置（`1.92 MB`，零 `tokio`/`openssl`）
-- [x] **确定性 `<1ms` 检测内核**：Unicode `U+E0000` 解码、BiDi/VS/零宽检测、Markdown 隐蔽注释与图像参数外泄检测、ChainDrop 写保护、Shell 与恶意 `git remote`/`git push` 剖析、Slopsquatting 核验与 `hookwall scan`
+- [x] **确定性 `<1ms` 检测内核**：Unicode `U+E0000` 解码、BiDi/VS/零宽检测、Markdown 隐蔽注释与图像参数外泄检测、ChainDrop 写保护、复合 Shell 破坏检测（`cd` 追踪、`find -delete`、`xargs rm -rf`、PowerShell `Remove-Item -Recurse -Force`、Git Bash Windows 路径归一化）、恶意 `git remote`/`git push` 剖析、Slopsquatting 核验与 `hookwall scan`
+- [x] **多工作区凭据域隔离**：`config.toml` 支持 `[workspace_profiles]`，在文件工具与链式 Shell 命令中统一阻断跨工作区与全局 `~/.aws`/`~/.npmrc`/`~/.ssh` 凭据串用
 - [x] **CI / GitHub Actions PR 防护**：自带含 SHA-256 校验的复合 `action.yml`，支持 `hookwall scan --format github` 行内批注与 `--format sarif`（SARIF 2.1.0）代码扫描输出
 - [x] **透明 stdio MCP 防火墙（`hookwall mcp-proxy`）**：零 `tokio` JSON-RPC 2.0 代理，拦截 MCP Tool Poisoning、SHA-256 工具 Schema 锁定防 Rug Pull、高危 `tools/call` 与有毒工具返回
-- [x] **6 大 Agent 自动挂钩、防自篡改 `allow` 与 `audit`**：支持 Claude Code、OpenCode、Cursor、OpenClaw、Codex、Hermes 的 `.bak` 无损挂钩/卸载、`allow`、`audit` 与 `doctor` 诊断 + `~/.hookwall/config.toml` 策略 + SHA-256 哈希链 `audit.jsonl` + 终端红框并列解码 UI
+- [x] **6 大 Agent 自动挂钩、彩色 `doctor --json`、`allow` 与 `audit`**：支持 Claude Code、OpenCode、Cursor、OpenClaw、Codex、Hermes 的 `.bak` 无损挂钩/卸载，`doctor [--json]` 一键体检（含 Windsurf/Cline/Gemini CLI 只读探测与回环 ONNX 侧车 `/health` 连通性检查），以及 SHA-256 哈希链 `audit.jsonl` 与终端红框并列解码 UI
 - [x] **演示靶场、四平台发布与可选语义侧车**：无害演示攻击靶场（`examples/demo-poisoned-repo/`）、四平台静态发布工作流与 `install.sh` / `install.ps1` / Scoop 清单，以及仅限本机回环的 ONNX 语义护栏接口（`zzq980308/shield-onnx-bi`，缺失模型目录或 HTTP 401 时提供清晰引导报错）
 
 ---

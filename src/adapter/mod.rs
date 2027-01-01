@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::event::{Decision, HookEvent, InspectionReport, SourceAgent};
@@ -52,6 +53,16 @@ pub trait AgentAdapter {
     fn uninstall(&self, home: &Path, cwd: &Path) -> Result<UninstallOutcome, String>;
 }
 
+/// Read-only hook discovery snapshot reported by `hookwall doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentHookStatus {
+    pub name: String,
+    pub detected: bool,
+    pub hooked: bool,
+    pub managed: bool,
+    pub config_path: String,
+}
+
 /// Return all 6 supported coding agent adapters in deterministic display order.
 pub fn all_adapters() -> Vec<Box<dyn AgentAdapter>> {
     vec![
@@ -62,6 +73,102 @@ pub fn all_adapters() -> Vec<Box<dyn AgentAdapter>> {
         Box::new(codex::CodexAdapter),
         Box::new(hermes::HermesAdapter),
     ]
+}
+
+/// Probe additional popular coding agents (Windsurf, Cline, Gemini CLI) in read-only mode
+/// so `hookwall doctor` surfaces their installation & hook status without altering user files.
+pub fn probe_extra_agents(home: &Path, _cwd: &Path) -> Vec<AgentHookStatus> {
+    let windsurf_dir = home.join(".codeium").join("windsurf");
+    let windsurf_hooks = windsurf_dir.join("hooks.json");
+    let windsurf_mcp = windsurf_dir.join("mcp_config.json");
+    let windsurf_cfg = if windsurf_hooks.exists() {
+        windsurf_hooks.clone()
+    } else if windsurf_mcp.exists() {
+        windsurf_mcp.clone()
+    } else {
+        windsurf_hooks.clone()
+    };
+    let windsurf_detected = windsurf_dir.exists() || command_exists_in_path("windsurf");
+    let windsurf_hooked =
+        file_references_hookwall(&windsurf_hooks) || file_references_hookwall(&windsurf_mcp);
+
+    let cline_dir = home.join(".cline");
+    let vscode_cline_dir = vscode_cline_storage_dir(home);
+    let cline_mcp = vscode_cline_dir
+        .as_ref()
+        .map(|d| d.join("settings").join("cline_mcp_settings.json"))
+        .unwrap_or_else(|| cline_dir.join("cline_mcp_settings.json"));
+    let cline_detected = cline_dir.exists()
+        || vscode_cline_dir.as_ref().is_some_and(|d| d.exists())
+        || command_exists_in_path("cline");
+    let cline_hooked = file_references_hookwall(&cline_mcp)
+        || file_references_hookwall(&cline_dir.join("hooks.json"));
+
+    let gemini_dir = home.join(".gemini");
+    let gemini_cfg = gemini_dir.join("settings.json");
+    let gemini_detected = gemini_dir.exists() || command_exists_in_path("gemini");
+    let gemini_hooked = file_references_hookwall(&gemini_cfg);
+
+    vec![
+        AgentHookStatus {
+            name: "Windsurf".to_string(),
+            detected: windsurf_detected,
+            hooked: windsurf_hooked,
+            managed: false,
+            config_path: windsurf_cfg.display().to_string(),
+        },
+        AgentHookStatus {
+            name: "Cline".to_string(),
+            detected: cline_detected,
+            hooked: cline_hooked,
+            managed: false,
+            config_path: cline_mcp.display().to_string(),
+        },
+        AgentHookStatus {
+            name: "Gemini CLI".to_string(),
+            detected: gemini_detected,
+            hooked: gemini_hooked,
+            managed: false,
+            config_path: gemini_cfg.display().to_string(),
+        },
+    ]
+}
+
+fn vscode_cline_storage_dir(home: &Path) -> Option<PathBuf> {
+    if cfg!(windows) {
+        env::var_os("APPDATA").map(|appdata| {
+            PathBuf::from(appdata)
+                .join("Code")
+                .join("User")
+                .join("globalStorage")
+                .join("saoudrizwan.claude-dev")
+        })
+    } else if cfg!(target_os = "macos") {
+        Some(
+            home.join("Library")
+                .join("Application Support")
+                .join("Code")
+                .join("User")
+                .join("globalStorage")
+                .join("saoudrizwan.claude-dev"),
+        )
+    } else {
+        Some(
+            home.join(".config")
+                .join("Code")
+                .join("User")
+                .join("globalStorage")
+                .join("saoudrizwan.claude-dev"),
+        )
+    }
+}
+
+fn file_references_hookwall(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("hookwall") && (lower.contains("guard") || lower.contains("mcp-proxy"))
 }
 
 /// Look up the concrete adapter for a given `SourceAgent`.

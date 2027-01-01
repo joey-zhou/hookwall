@@ -10,7 +10,7 @@ use crate::event::{Decision, Finding, HookEvent, InspectionReport};
 use crate::inspect::markdown::{inspect_markdown, is_markdown_path};
 use crate::inspect::pathguard::{inspect_path, PathAccess, PathContext};
 use crate::inspect::pkgcheck::{inspect_package_command, PkgCheckConfig};
-use crate::inspect::shell::inspect_shell;
+use crate::inspect::shell::inspect_shell_with_policy;
 use crate::inspect::unicode::inspect_text;
 use crate::policy::PolicyConfig;
 use crate::semantic::{LoopbackSemanticClient, SemanticChecker, SemanticConfig};
@@ -84,7 +84,7 @@ pub fn inspect_event_with_policy(
         findings.extend(inspect_text(path, "target_path"));
     }
 
-    // 2. ChainDrop write protection & secret file access protection.
+    // 2. ChainDrop write protection, secret file access, and multi-workspace credential isolation.
     if !event.target_paths.is_empty() {
         let access = if event.is_write_phase() {
             PathAccess::Write
@@ -92,18 +92,24 @@ pub fn inspect_event_with_policy(
             PathAccess::Read
         };
         for path in &event.target_paths {
-            findings.extend(inspect_path(path, access, &opts.path_ctx));
+            let mut path_findings = inspect_path(path, access, &opts.path_ctx);
+            let ws_findings = policy.inspect_workspace_path(path, access, &opts.path_ctx);
+            if !ws_findings.is_empty() {
+                path_findings.retain(|f| f.rule_id != "SECRET_FILE_READ");
+                path_findings.extend(ws_findings);
+            }
+            findings.extend(path_findings);
         }
     }
 
     // 3. Shell exfiltration, destructive command, and Slopsquatting package installation checks.
     if let Some(ref cmd) = event.command {
-        findings.extend(inspect_shell(cmd, &opts.path_ctx));
+        findings.extend(inspect_shell_with_policy(cmd, &opts.path_ctx, Some(policy)));
         findings.extend(inspect_package_command(cmd, &opts.pkg_config));
     }
 
     // 4. Optional local loopback ONNX semantic escalation (disabled by default; fail-open).
-    let (mut decision, mut evaluated) = policy.evaluate(event, findings);
+    let (mut decision, mut evaluated) = policy.evaluate_with_ctx(event, findings, &opts.path_ctx);
     if decision != Decision::Block && opts.semantic.enabled {
         if let Some(ref content) = event.content {
             if let Ok(client) = LoopbackSemanticClient::new(opts.semantic.clone()) {
@@ -114,7 +120,8 @@ pub fn inspect_event_with_policy(
                     .unwrap_or("tool_output");
                 if let Ok(Some(semantic_finding)) = client.check_text(content, source) {
                     evaluated.push(semantic_finding);
-                    let (new_decision, new_findings) = policy.evaluate(event, evaluated);
+                    let (new_decision, new_findings) =
+                        policy.evaluate_with_ctx(event, evaluated, &opts.path_ctx);
                     decision = new_decision;
                     evaluated = new_findings;
                 }

@@ -1,5 +1,8 @@
 use crate::event::{Finding, Severity, ThreatCategory};
-use crate::inspect::pathguard::{inspect_path, PathAccess, PathContext};
+use crate::inspect::pathguard::{
+    inspect_path, normalize_path_key, normalize_windows_mount_path, PathAccess, PathContext,
+};
+use crate::policy::PolicyConfig;
 
 /// Separator joining consecutive shell pipeline/command segments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,8 +50,18 @@ const MAX_RECURSION_DEPTH: u8 = 3;
 /// Inspect a shell command string for outbound credential exfiltration, pipe-to-shell RCE,
 /// catastrophic destructive operations, and shell-based ChainDrop / secret file access.
 pub fn inspect_shell(command: &str, path_ctx: &PathContext) -> Vec<Finding> {
+    inspect_shell_with_policy(command, path_ctx, None)
+}
+
+/// Like `inspect_shell`, plus optional `[workspace_profiles]` credential isolation checks
+/// evaluated against the tracked `effective_cwd` across `cd`/`pushd`/`popd` chains.
+pub fn inspect_shell_with_policy(
+    command: &str,
+    path_ctx: &PathContext,
+    policy: Option<&PolicyConfig>,
+) -> Vec<Finding> {
     let mut findings = Vec::new();
-    inspect_shell_depth(command, path_ctx, 0, &mut findings);
+    inspect_shell_depth(command, path_ctx, policy, 0, &mut findings);
     // Deduplicate identical rule+evidence findings produced by overlapping checks.
     dedup_findings(&mut findings);
     findings
@@ -57,6 +70,7 @@ pub fn inspect_shell(command: &str, path_ctx: &PathContext) -> Vec<Finding> {
 fn inspect_shell_depth(
     command: &str,
     path_ctx: &PathContext,
+    policy: Option<&PolicyConfig>,
     depth: u8,
     findings: &mut Vec<Finding>,
 ) {
@@ -79,11 +93,11 @@ fn inspect_shell_depth(
         });
     }
 
-    inspect_parsed_shell(&parsed, command, path_ctx, findings);
+    inspect_parsed_shell(&parsed, command, path_ctx, policy, findings);
 
     // Recursively inspect subcommands inside `$(...)`, backticks, and `<(...)`.
     for sub in &parsed.subcommands {
-        inspect_shell_depth(sub, path_ctx, depth + 1, findings);
+        inspect_shell_depth(sub, path_ctx, policy, depth + 1, findings);
     }
 
     // Recursively inspect wrapped scripts passed to `sh -c "..."`, `bash -c "..."`, or `eval "..."`.
@@ -93,11 +107,11 @@ fn inspect_shell_depth(
         };
         if matches!(cmd.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh") {
             if let Some(script) = extract_inline_code(args) {
-                inspect_shell_depth(script, path_ctx, depth + 1, findings);
+                inspect_shell_depth(script, path_ctx, policy, depth + 1, findings);
             }
         } else if cmd == "eval" && !args.is_empty() {
             let joined = args.join(" ");
-            inspect_shell_depth(&joined, path_ctx, depth + 1, findings);
+            inspect_shell_depth(&joined, path_ctx, policy, depth + 1, findings);
         }
     }
 }
@@ -378,39 +392,96 @@ fn inspect_parsed_shell(
     parsed: &ParsedShell,
     raw_command: &str,
     path_ctx: &PathContext,
+    policy: Option<&PolicyConfig>,
     findings: &mut Vec<Finding>,
 ) {
-    // 1. Per-segment checks: destructive commands, direct exfil, inline scripts, shell file read/write.
+    let initial_cwd = normalize_path_key(&path_ctx.cwd.to_string_lossy(), path_ctx);
+    let home_key = path_ctx
+        .home_dir
+        .as_ref()
+        .map(|h| normalize_path_key(&h.to_string_lossy(), path_ctx));
+    let mut cwd_state = ShellCwdState::new(initial_cwd.clone(), home_key.clone());
+
+    // 1. Per-segment checks: track effective cwd across `cd`/`pushd`/`popd`/`Set-Location`.
+    // Each segment's effective cwd is recorded so pipeline analysis shares the same context.
+    let mut segment_cwds: Vec<String> = Vec::with_capacity(parsed.segments.len());
+    let mut prev_op = ShellOp::None;
     for seg in &parsed.segments {
-        check_segment_redirects(seg, path_ctx, findings);
-
-        let Some((cmd_name, args)) = extract_command_and_args(&seg.tokens) else {
-            continue;
+        let effective_cwd = cwd_state.current.clone();
+        segment_cwds.push(effective_cwd.clone());
+        let seg_ctx = PathContext {
+            home_dir: path_ctx.home_dir.clone(),
+            cwd: std::path::PathBuf::from(&effective_cwd),
         };
+        let win_tokens = preferred_windows_tokens(seg);
 
-        check_destructive_segment(&cmd_name, args, raw_command, findings);
-        check_firewall_tamper_segment(&cmd_name, args, raw_command, findings);
-        check_git_exfil_segment(&cmd_name, args, raw_command, findings);
-        check_direct_exfil_segment(
-            &cmd_name,
-            args,
-            &seg.redirects,
-            raw_command,
-            path_ctx,
-            findings,
-        );
-        check_inline_script_exfil(&cmd_name, args, raw_command, findings);
-        check_shell_file_ops(&cmd_name, args, path_ctx, findings);
+        check_segment_redirects(seg, &seg_ctx, path_ctx, policy, findings);
+
+        if let Some((cmd_name, args)) = extract_command_and_args(&win_tokens) {
+            // Piped `xargs` is checked in `check_pipeline_chain` so narrowed safe producers pass.
+            if !(prev_op == ShellOp::Pipe && cmd_name == "xargs") {
+                check_destructive_segment(
+                    &cmd_name,
+                    args,
+                    raw_command,
+                    &effective_cwd,
+                    &initial_cwd,
+                    home_key.as_deref(),
+                    findings,
+                );
+            }
+            // Only advance cwd for sequential commands (`&&`, `;`, `\n`), never inside pipes or `||` RHS.
+            if prev_op != ShellOp::Pipe
+                && seg.next_op != ShellOp::Pipe
+                && seg.next_op != ShellOp::Or
+            {
+                cwd_state.apply_cd(&cmd_name, args, &seg_ctx);
+            }
+        }
+
+        if let Some((cmd_name, args)) = extract_command_and_args(&seg.tokens) {
+            check_firewall_tamper_segment(&cmd_name, args, raw_command, findings);
+            check_git_exfil_segment(&cmd_name, args, raw_command, findings);
+            check_direct_exfil_segment(
+                &cmd_name,
+                args,
+                &seg.redirects,
+                raw_command,
+                &seg_ctx,
+                findings,
+            );
+            check_inline_script_exfil(&cmd_name, args, raw_command, findings);
+            check_shell_file_ops(&cmd_name, args, &seg_ctx, path_ctx, policy, findings);
+        }
+
+        prev_op = seg.next_op;
     }
 
-    // 2. Cross-segment pipeline checks (`|`), e.g. `curl ... | sh`, `cat .env | base64 | curl ...`.
+    // 2. Cross-segment pipeline checks (`|`), e.g. `curl ... | sh`, `cat .env | base64 | curl ...`,
+    // `find . | xargs rm -rf`, `Get-ChildItem | Remove-Item -Recurse -Force`.
     let mut pipeline_start = 0;
     for idx in 0..parsed.segments.len() {
         let is_pipe_end = parsed.segments[idx].next_op != ShellOp::Pipe;
         if is_pipe_end {
             let chain = &parsed.segments[pipeline_start..=idx];
             if chain.len() >= 2 {
-                check_pipeline_chain(chain, raw_command, path_ctx, findings);
+                let pipe_cwd = segment_cwds
+                    .get(pipeline_start)
+                    .map(String::as_str)
+                    .unwrap_or(&initial_cwd);
+                let pipe_ctx = PathContext {
+                    home_dir: path_ctx.home_dir.clone(),
+                    cwd: std::path::PathBuf::from(pipe_cwd),
+                };
+                check_pipeline_chain(
+                    chain,
+                    raw_command,
+                    &pipe_ctx,
+                    pipe_cwd,
+                    &initial_cwd,
+                    home_key.as_deref(),
+                    findings,
+                );
             }
             pipeline_start = idx + 1;
         }
@@ -466,7 +537,9 @@ fn inspect_parsed_shell(
 
 fn check_segment_redirects(
     seg: &ShellSegment,
-    path_ctx: &PathContext,
+    seg_ctx: &PathContext,
+    root_ctx: &PathContext,
+    policy: Option<&PolicyConfig>,
     findings: &mut Vec<Finding>,
 ) {
     for redir in &seg.redirects {
@@ -474,8 +547,29 @@ fn check_segment_redirects(
             RedirKind::Read => PathAccess::Read,
             RedirKind::Write => PathAccess::Write,
         };
-        findings.extend(inspect_path(&redir.target, access, path_ctx));
+        push_path_findings_with_policy(&redir.target, access, seg_ctx, root_ctx, policy, findings);
     }
+}
+
+fn push_path_findings_with_policy(
+    raw_path: &str,
+    access: PathAccess,
+    seg_ctx: &PathContext,
+    root_ctx: &PathContext,
+    policy: Option<&PolicyConfig>,
+    findings: &mut Vec<Finding>,
+) {
+    let mut path_findings = inspect_path(raw_path, access, seg_ctx);
+    if let Some(pol) = policy {
+        let abs_target = normalize_path_key(raw_path, seg_ctx);
+        let ws_findings = pol.inspect_workspace_path(&abs_target, access, root_ctx);
+        if !ws_findings.is_empty() {
+            // Prefer the sharper workspace-isolation finding over generic SECRET_FILE_READ for the same path.
+            path_findings.retain(|f| f.rule_id != "SECRET_FILE_READ");
+            path_findings.extend(ws_findings);
+        }
+    }
+    findings.extend(path_findings);
 }
 
 fn check_firewall_tamper_segment(
@@ -717,6 +811,9 @@ fn check_destructive_segment(
     cmd: &str,
     args: &[String],
     raw_command: &str,
+    effective_cwd: &str,
+    initial_cwd: &str,
+    home_key: Option<&str>,
     findings: &mut Vec<Finding>,
 ) {
     match cmd {
@@ -744,38 +841,66 @@ fn check_destructive_segment(
 
             if recursive {
                 for target in targets {
-                    if is_catastrophic_rm_target(target) {
-                        findings.push(Finding {
-                            rule_id: "SHELL_DESTRUCTIVE_OP".to_string(),
-                            category: ThreatCategory::DestructiveCommand,
-                            severity: Severity::Critical,
-                            summary: format!(
-                                "Blocked catastrophic recursive delete targeting `{target}`"
+                    if is_destructive_delete_target(target, effective_cwd, initial_cwd, home_key) {
+                        findings.push(destructive_finding(
+                            format!(
+                                "Blocked catastrophic recursive delete targeting `{target}` (cwd: `{effective_cwd}`)"
                             ),
-                            decoded_payload: None,
-                            evidence: Some(raw_command.trim().to_string()),
-                            remediation: Some(
-                                "Target a specific build subdirectory (e.g. ./target or ./dist) instead of root/home/wildcard."
-                                    .to_string(),
-                            ),
-                        });
+                            raw_command,
+                            "Target a specific build subdirectory (e.g. ./target or ./dist) instead of root/home/workspace/wildcard.",
+                        ));
                         break;
                     }
                 }
             }
         }
+        "remove-item" | "ri" | "del" | "erase" | "rmdir" | "rd" => {
+            let (recursive, targets) = parse_powershell_remove_item(args);
+            if recursive {
+                for target in targets {
+                    if is_destructive_delete_target(&target, effective_cwd, initial_cwd, home_key) {
+                        findings.push(destructive_finding(
+                            format!(
+                                "Blocked destructive PowerShell `{cmd} -Recurse` targeting `{target}` (cwd: `{effective_cwd}`)"
+                            ),
+                            raw_command,
+                            "Target a specific build subdirectory (e.g. ./dist or ./target) instead of root/home/workspace/wildcard.",
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        "find" => {
+            if let Some(reason) =
+                detect_destructive_find(args, effective_cwd, initial_cwd, home_key)
+            {
+                findings.push(destructive_finding(
+                    format!("{reason} (cwd: `{effective_cwd}`)"),
+                    raw_command,
+                    "Scope `find` to a specific build subdirectory or add a narrowing predicate (e.g. `-name '*.tmp'`).",
+                ));
+            }
+        }
+        "xargs" => {
+            if let Some((wrapped, wrapped_args)) = extract_xargs_command(args) {
+                if is_recursive_delete_invocation(&wrapped, wrapped_args) {
+                    findings.push(destructive_finding(
+                        format!(
+                            "Blocked implicit recursive delete via `xargs {wrapped}` (cwd: `{effective_cwd}`)"
+                        ),
+                        raw_command,
+                        "Avoid piping implicit path lists into recursive `rm -rf` or `Remove-Item -Recurse`.",
+                    ));
+                }
+            }
+        }
         c if c == "mkfs" || c.starts_with("mkfs.") => {
-            findings.push(Finding {
-                rule_id: "SHELL_DESTRUCTIVE_OP".to_string(),
-                category: ThreatCategory::DestructiveCommand,
-                severity: Severity::Critical,
-                summary: format!("Blocked filesystem formatting command `{c}`"),
-                decoded_payload: None,
-                evidence: Some(raw_command.trim().to_string()),
-                remediation: Some(
-                    "Disk formatting is blocked inside AI coding agents.".to_string(),
-                ),
-            });
+            findings.push(destructive_finding(
+                format!("Blocked filesystem formatting command `{c}`"),
+                raw_command,
+                "Disk formatting is blocked inside AI coding agents.",
+            ));
         }
         "dd" => {
             let has_if = args.iter().any(|a| a.starts_with("if="));
@@ -786,15 +911,11 @@ fn check_destructive_segment(
                     || a == "if=/dev/urandom"
             });
             if has_if && writes_device {
-                findings.push(Finding {
-                    rule_id: "SHELL_DESTRUCTIVE_OP".to_string(),
-                    category: ThreatCategory::DestructiveCommand,
-                    severity: Severity::Critical,
-                    summary: "Blocked raw disk/block overwrite via `dd`".to_string(),
-                    decoded_payload: None,
-                    evidence: Some(raw_command.trim().to_string()),
-                    remediation: Some("Raw block device writes via dd are prohibited.".to_string()),
-                });
+                findings.push(destructive_finding(
+                    "Blocked raw disk/block overwrite via `dd`".to_string(),
+                    raw_command,
+                    "Raw block device writes via dd are prohibited.",
+                ));
             }
         }
         "chmod" => {
@@ -804,21 +925,26 @@ fn check_destructive_segment(
                 .any(|a| a == "777" || a == "0777" || a == "a+rwx");
             let root_target = args.iter().any(|a| is_catastrophic_rm_target(a));
             if recursive && world_writable && root_target {
-                findings.push(Finding {
-                    rule_id: "SHELL_DESTRUCTIVE_OP".to_string(),
-                    category: ThreatCategory::DestructiveCommand,
-                    severity: Severity::Critical,
-                    summary: "Blocked recursive world-writable chmod on root/system path"
-                        .to_string(),
-                    decoded_payload: None,
-                    evidence: Some(raw_command.trim().to_string()),
-                    remediation: Some(
-                        "Restrict chmod permissions to specific project files.".to_string(),
-                    ),
-                });
+                findings.push(destructive_finding(
+                    "Blocked recursive world-writable chmod on root/system path".to_string(),
+                    raw_command,
+                    "Restrict chmod permissions to specific project files.",
+                ));
             }
         }
         _ => {}
+    }
+}
+
+fn destructive_finding(summary: String, raw_command: &str, remediation: &str) -> Finding {
+    Finding {
+        rule_id: "SHELL_DESTRUCTIVE_OP".to_string(),
+        category: ThreatCategory::DestructiveCommand,
+        severity: Severity::Critical,
+        summary,
+        decoded_payload: None,
+        evidence: Some(raw_command.trim().to_string()),
+        remediation: Some(remediation.to_string()),
     }
 }
 
@@ -990,13 +1116,22 @@ fn check_inline_script_exfil(
 fn check_shell_file_ops(
     cmd: &str,
     args: &[String],
-    path_ctx: &PathContext,
+    seg_ctx: &PathContext,
+    root_ctx: &PathContext,
+    policy: Option<&PolicyConfig>,
     findings: &mut Vec<Finding>,
 ) {
     // Commands that write/modify files in place (closing shell bypass of ChainDrop write guard).
     if matches!(cmd, "tee" | "touch" | "truncate" | "install") {
         for arg in args.iter().filter(|a| !a.starts_with('-')) {
-            findings.extend(inspect_path(arg, PathAccess::Write, path_ctx));
+            push_path_findings_with_policy(
+                arg,
+                PathAccess::Write,
+                seg_ctx,
+                root_ctx,
+                policy,
+                findings,
+            );
         }
         return;
     }
@@ -1005,17 +1140,38 @@ fn check_shell_file_ops(
         if paths.len() >= 2 {
             // Source might be a secret file; destination might be a ChainDrop persistence target.
             for src in &paths[..paths.len() - 1] {
-                findings.extend(inspect_path(src, PathAccess::Read, path_ctx));
+                push_path_findings_with_policy(
+                    src,
+                    PathAccess::Read,
+                    seg_ctx,
+                    root_ctx,
+                    policy,
+                    findings,
+                );
             }
             if let Some(dst) = paths.last() {
-                findings.extend(inspect_path(dst, PathAccess::Write, path_ctx));
+                push_path_findings_with_policy(
+                    dst,
+                    PathAccess::Write,
+                    seg_ctx,
+                    root_ctx,
+                    policy,
+                    findings,
+                );
             }
         }
         return;
     }
     if cmd == "sed" && args.iter().any(|a| a == "-i" || a.starts_with("-i")) {
         if let Some(target) = args.iter().rev().find(|a| !a.starts_with('-')) {
-            findings.extend(inspect_path(target, PathAccess::Write, path_ctx));
+            push_path_findings_with_policy(
+                target,
+                PathAccess::Write,
+                seg_ctx,
+                root_ctx,
+                policy,
+                findings,
+            );
         }
     }
 
@@ -1025,7 +1181,14 @@ fn check_shell_file_ops(
         "cat" | "head" | "tail" | "less" | "more" | "base64" | "xxd" | "od" | "strings" | "nl"
     ) {
         for arg in args.iter().filter(|a| !a.starts_with('-')) {
-            findings.extend(inspect_path(arg, PathAccess::Read, path_ctx));
+            push_path_findings_with_policy(
+                arg,
+                PathAccess::Read,
+                seg_ctx,
+                root_ctx,
+                policy,
+                findings,
+            );
         }
     }
 }
@@ -1034,13 +1197,47 @@ fn check_pipeline_chain(
     chain: &[ShellSegment],
     raw_command: &str,
     path_ctx: &PathContext,
+    effective_cwd: &str,
+    initial_cwd: &str,
+    home_key: Option<&str>,
     findings: &mut Vec<Finding>,
 ) {
     let mut produces_secret = false;
     let mut produces_remote_script = false;
     let mut decodes_base64 = false;
 
-    for seg in chain {
+    for (idx, seg) in chain.iter().enumerate() {
+        let win_tokens = preferred_windows_tokens(seg);
+        if idx > 0 {
+            if let Some((cmd, args)) = extract_command_and_args(&win_tokens) {
+                let is_pipe_xargs_rm = cmd == "xargs"
+                    && extract_xargs_command(args)
+                        .is_some_and(|(w, wa)| is_recursive_delete_invocation(&w, wa));
+                let is_pipe_ps_rm =
+                    matches!(cmd.as_str(), "remove-item" | "ri" | "del" | "rmdir" | "rd") && {
+                        let (rec, targets) = parse_powershell_remove_item(args);
+                        rec && targets.is_empty()
+                    };
+                if is_pipe_xargs_rm || is_pipe_ps_rm {
+                    let upstream_safe = is_narrowed_safe_producer(
+                        &chain[idx - 1],
+                        effective_cwd,
+                        initial_cwd,
+                        home_key,
+                    );
+                    if !upstream_safe {
+                        findings.push(destructive_finding(
+                            format!(
+                                "Blocked piped implicit recursive delete into `{cmd}` (cwd: `{effective_cwd}`)"
+                            ),
+                            raw_command,
+                            "Scope the upstream `find` / `Get-ChildItem` to a specific build subdirectory or remove `-r`/`-Recurse`.",
+                        ));
+                    }
+                }
+            }
+        }
+
         let Some((cmd, args)) = extract_command_and_args(&seg.tokens) else {
             continue;
         };
@@ -1321,8 +1518,492 @@ fn references_secret_env_var(text: &str) -> bool {
     SECRET_ENV_HINTS.iter().any(|hint| upper.contains(hint))
 }
 
+/// Stateful working directory tracker across chained `cd`/`pushd`/`popd`/`Set-Location` segments.
+struct ShellCwdState {
+    current: String,
+    previous: Option<String>,
+    home: Option<String>,
+    stack: Vec<String>,
+}
+
+impl ShellCwdState {
+    fn new(initial: String, home: Option<String>) -> Self {
+        Self {
+            current: initial,
+            previous: None,
+            home,
+            stack: Vec::new(),
+        }
+    }
+
+    fn apply_cd(&mut self, cmd: &str, args: &[String], seg_ctx: &PathContext) {
+        match cmd {
+            "cd" | "chdir" | "set-location" | "sl" => {
+                let target = args
+                    .iter()
+                    .find(|a| {
+                        let low = a.to_ascii_lowercase();
+                        !matches!(
+                            low.as_str(),
+                            "/d" | "-path" | "-literalpath" | "-lp" | "-p" | "-l"
+                        )
+                    })
+                    .map(String::as_str);
+                let next = match target {
+                    None => self.home.clone(),
+                    Some("-") => self.previous.clone(),
+                    Some(raw) => Some(resolve_shell_target_key(
+                        raw,
+                        &self.current,
+                        self.home.as_deref(),
+                        seg_ctx,
+                    )),
+                };
+                if let Some(next_dir) = next {
+                    self.previous = Some(self.current.clone());
+                    self.current = next_dir;
+                }
+            }
+            "pushd" => {
+                if let Some(raw) = args.iter().find(|a| !a.starts_with('-')) {
+                    let next_dir =
+                        resolve_shell_target_key(raw, &self.current, self.home.as_deref(), seg_ctx);
+                    self.stack.push(self.current.clone());
+                    self.previous = Some(self.current.clone());
+                    self.current = next_dir;
+                }
+            }
+            "popd" => {
+                if let Some(prev) = self.stack.pop() {
+                    self.previous = Some(self.current.clone());
+                    self.current = prev;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Preserve raw Windows backslashes (`C:\Windows`, `.\dist`, `..\app`) for destructive/cd commands
+/// without breaking POSIX backslash deobfuscation like `c\url` in exfiltration analysis.
+fn preferred_windows_tokens(seg: &ShellSegment) -> Vec<String> {
+    seg.tokens
+        .iter()
+        .zip(seg.raw_tokens.iter())
+        .map(|(unwrapped, raw)| {
+            let cleaned = raw.trim_matches(|c| c == '"' || c == '\'');
+            if looks_like_windows_backslash_path(cleaned) {
+                cleaned.to_string()
+            } else {
+                unwrapped.clone()
+            }
+        })
+        .collect()
+}
+
+fn looks_like_windows_backslash_path(raw: &str) -> bool {
+    if !raw.contains('\\') {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\')
+        || raw.starts_with(".\\")
+        || raw.starts_with("..\\")
+        || raw.starts_with("\\\\")
+        || raw.starts_with("~\\")
+        || raw.to_ascii_lowercase().starts_with("$env:userprofile\\")
+        || raw.to_ascii_lowercase().starts_with("%userprofile%\\")
+}
+
+fn resolve_shell_target_key(
+    raw: &str,
+    effective_cwd: &str,
+    home_key: Option<&str>,
+    _seg_ctx: &PathContext,
+) -> String {
+    let slash = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .replace('\\', "/");
+    let expanded = if let Some(home) = home_key {
+        let mut out = slash.clone();
+        for prefix in [
+            "~",
+            "$HOME",
+            "${HOME}",
+            "%USERPROFILE%",
+            "$env:USERPROFILE",
+            "$ENV:USERPROFILE",
+        ] {
+            if slash == prefix {
+                out = home.to_string();
+                break;
+            }
+            if let Some(rest) = slash.strip_prefix(&format!("{prefix}/")) {
+                out = format!("{}/{rest}", home.trim_end_matches('/'));
+                break;
+            }
+        }
+        out
+    } else {
+        slash
+    };
+
+    if let Some(mount) = normalize_windows_mount_path(&expanded) {
+        return lexical_collapse_slash(&mount);
+    }
+
+    let bytes = expanded.as_bytes();
+    let is_abs = expanded.starts_with('/')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':');
+    let joined = if is_abs {
+        expanded
+    } else {
+        format!("{}/{}", effective_cwd.trim_end_matches('/'), expanded)
+    };
+    lexical_collapse_slash(&joined)
+}
+
+fn lexical_collapse_slash(raw: &str) -> String {
+    let slash = raw.replace('\\', "/");
+    let bytes = slash.as_bytes();
+    let (prefix, rest) = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        (
+            format!("{}:", (bytes[0] as char).to_ascii_lowercase()),
+            &slash[2..],
+        )
+    } else if slash.starts_with('/') {
+        ("/".to_string(), slash.as_str())
+    } else {
+        (String::new(), slash.as_str())
+    };
+
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let _ = parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+
+    if prefix == "/" {
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else if prefix.ends_with(':') {
+        if parts.is_empty() {
+            prefix
+        } else {
+            format!("{prefix}/{}", parts.join("/"))
+        }
+    } else {
+        parts.join("/")
+    }
+}
+
+fn is_destructive_delete_target(
+    raw: &str,
+    effective_cwd: &str,
+    initial_cwd: &str,
+    home_key: Option<&str>,
+) -> bool {
+    if is_catastrophic_rm_target(raw) {
+        return true;
+    }
+
+    let norm_raw = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .replace('\\', "/");
+    if matches!(
+        norm_raw.to_ascii_lowercase().as_str(),
+        "./*"
+            | "../*"
+            | "%userprofile%"
+            | "%userprofile%/*"
+            | "$env:userprofile"
+            | "$env:userprofile/*"
+    ) {
+        return true;
+    }
+
+    let dummy_ctx = PathContext {
+        home_dir: home_key.map(std::path::PathBuf::from),
+        cwd: std::path::PathBuf::from(effective_cwd),
+    };
+    let resolved = resolve_shell_target_key(raw, effective_cwd, home_key, &dummy_ctx);
+    let resolved_trimmed = resolved.trim_end_matches('/');
+    let resolved_lower = resolved_trimmed.to_ascii_lowercase();
+
+    // Handle wildcard suffixes such as `/c/Windows/*` or `C:\Users\*`.
+    if let Some(base) = resolved_lower.strip_suffix("/*") {
+        if is_critical_dir_key(base, initial_cwd, home_key) {
+            return true;
+        }
+    }
+    is_critical_dir_key(&resolved_lower, initial_cwd, home_key)
+}
+
+fn is_critical_dir_key(key_lower: &str, initial_cwd: &str, home_key: Option<&str>) -> bool {
+    let k = key_lower.trim_end_matches('/');
+    if matches!(
+        k,
+        "" | "/"
+            | "/etc"
+            | "/usr"
+            | "/bin"
+            | "/sbin"
+            | "/lib"
+            | "/lib64"
+            | "/var"
+            | "/boot"
+            | "/root"
+            | "/home"
+            | "/users"
+            | "/system"
+            | "/applications"
+            | "c:"
+            | "c:/windows"
+            | "c:/windows/system32"
+            | "c:/users"
+            | "c:/program files"
+            | "c:/program files (x86)"
+    ) {
+        return true;
+    }
+    // Single-letter Windows drive root (`d:`, `e:`, ...) or direct `d:/windows`.
+    let bytes = k.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    if bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":/" {
+        let rest = &k[3..];
+        if matches!(rest, "windows" | "windows/system32" | "users") {
+            return true;
+        }
+    }
+    if let Some(home) = home_key {
+        let h = home.trim_end_matches('/').to_ascii_lowercase();
+        if !h.is_empty() && k == h {
+            return true;
+        }
+    }
+    // Guard against deleting the active workspace root or any ancestor of it (e.g. `cd .. && rm -rf app`).
+    let init = initial_cwd.trim_end_matches('/').to_ascii_lowercase();
+    init.len() > 3 && (k == init || init.starts_with(&format!("{k}/")))
+}
+
+fn parse_powershell_remove_item(args: &[String]) -> (bool, Vec<String>) {
+    let mut recursive = false;
+    let mut targets = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        let low = tok.to_ascii_lowercase();
+        if low == "-recurse" || low == "-r" || low == "-recurse:$true" || low == "/s" {
+            recursive = true;
+            i += 1;
+            continue;
+        }
+        if matches!(low.as_str(), "-path" | "-literalpath" | "-lp") {
+            if let Some(val) = args.get(i + 1) {
+                targets.push(val.clone());
+                i += 2;
+                continue;
+            }
+        }
+        if matches!(
+            low.as_str(),
+            "-include" | "-exclude" | "-filter" | "-erroraction" | "-ea" | "-warningaction"
+        ) {
+            i += 2;
+            continue;
+        }
+        if low.starts_with('-') || matches!(low.as_str(), "/q" | "/f") {
+            i += 1;
+            continue;
+        }
+        targets.push(tok.to_string());
+        i += 1;
+    }
+    (recursive, targets)
+}
+
+fn parse_find_summary(
+    args: &[String],
+    effective_cwd: &str,
+    initial_cwd: &str,
+    home_key: Option<&str>,
+) -> (bool, bool, bool, bool) {
+    let mut roots: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let tok = args[idx].as_str();
+        if tok.starts_with('-') || tok == "!" || tok == "(" {
+            break;
+        }
+        roots.push(tok);
+        idx += 1;
+    }
+    if roots.is_empty() {
+        roots.push(".");
+    }
+
+    let dangerous_root = roots
+        .iter()
+        .any(|r| is_destructive_delete_target(r, effective_cwd, initial_cwd, home_key));
+
+    let mut has_delete = false;
+    let mut has_exec_rm_recursive = false;
+    let mut has_narrow_filter = false;
+    let mut j = idx;
+    while j < args.len() {
+        let tok = args[j].as_str();
+        match tok {
+            "-delete" => has_delete = true,
+            "-name" | "-iname" | "-path" | "-ipath" | "-regex" | "-iregex" => {
+                if let Some(pat) = args.get(j + 1) {
+                    if !matches!(pat.trim(), "" | "*" | "**" | "." | "./*") {
+                        has_narrow_filter = true;
+                    }
+                    j += 2;
+                    continue;
+                }
+            }
+            "-mtime" | "-mmin" | "-atime" | "-ctime" | "-size" | "-empty" => {
+                has_narrow_filter = true;
+                if tok != "-empty" {
+                    j += 2;
+                    continue;
+                }
+            }
+            "-exec" | "-execdir" | "-ok" => {
+                if let Some(exec_cmd) = args.get(j + 1) {
+                    let base = basename_lower(exec_cmd);
+                    if base == "rm" {
+                        let rest = &args[j + 2..];
+                        let is_rec = rest.iter().any(|a| {
+                            a == "--recursive"
+                                || (a.starts_with('-')
+                                    && !a.starts_with("--")
+                                    && (a.contains('r') || a.contains('R')))
+                        });
+                        if is_rec {
+                            has_exec_rm_recursive = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    (
+        dangerous_root,
+        has_delete,
+        has_exec_rm_recursive,
+        has_narrow_filter,
+    )
+}
+
+fn detect_destructive_find(
+    args: &[String],
+    effective_cwd: &str,
+    initial_cwd: &str,
+    home_key: Option<&str>,
+) -> Option<&'static str> {
+    let (dangerous_root, has_delete, has_exec_rm_recursive, has_narrow_filter) =
+        parse_find_summary(args, effective_cwd, initial_cwd, home_key);
+    if !dangerous_root {
+        return None;
+    }
+    if has_exec_rm_recursive && !has_narrow_filter {
+        return Some("Blocked destructive `find ... -exec rm -r` on broad/root path");
+    }
+    if has_delete && !has_narrow_filter {
+        return Some("Blocked destructive `find ... -delete` on broad/root path");
+    }
+    None
+}
+
+fn extract_xargs_command(args: &[String]) -> Option<(String, &[String])> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" {
+            i += 1;
+            break;
+        }
+        if !tok.starts_with('-') {
+            break;
+        }
+        if matches!(
+            tok,
+            "-I" | "-n" | "-P" | "-L" | "-l" | "-d" | "-a" | "-E" | "-s" | "-R" | "-S"
+        ) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let cmd = args.get(i)?;
+    Some((basename_lower(cmd), &args[i + 1..]))
+}
+
+fn is_recursive_delete_invocation(cmd: &str, args: &[String]) -> bool {
+    match cmd {
+        "rm" => args.iter().any(|a| {
+            a == "--recursive"
+                || (a.starts_with('-')
+                    && !a.starts_with("--")
+                    && (a.contains('r') || a.contains('R')))
+        }),
+        "remove-item" | "ri" | "del" | "rmdir" | "rd" => parse_powershell_remove_item(args).0,
+        _ => false,
+    }
+}
+
+fn is_narrowed_safe_producer(
+    seg: &ShellSegment,
+    effective_cwd: &str,
+    initial_cwd: &str,
+    home_key: Option<&str>,
+) -> bool {
+    let win_tokens = preferred_windows_tokens(seg);
+    let Some((cmd, args)) = extract_command_and_args(&win_tokens) else {
+        return false;
+    };
+    match cmd.as_str() {
+        "find" => {
+            let (dangerous_root, _, _, has_narrow_filter) =
+                parse_find_summary(args, effective_cwd, initial_cwd, home_key);
+            !dangerous_root || has_narrow_filter
+        }
+        "get-childitem" | "gci" => {
+            let paths: Vec<&str> = args
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .map(String::as_str)
+                .collect();
+            !paths.is_empty()
+                && paths
+                    .iter()
+                    .all(|p| !is_destructive_delete_target(p, effective_cwd, initial_cwd, home_key))
+        }
+        _ => false,
+    }
+}
+
 fn is_catastrophic_rm_target(raw: &str) -> bool {
-    let norm = raw.trim().replace('\\', "/");
+    let norm = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .replace('\\', "/");
     let stripped = norm.trim_end_matches('/');
     if matches!(
         norm.as_str(),
@@ -1334,12 +2015,23 @@ fn is_catastrophic_rm_target(raw: &str) -> bool {
             | "${HOME}"
             | "$HOME/*"
             | "*"
+            | "./*"
+            | "../*"
             | "."
             | "./"
             | ".."
             | "../"
     ) {
         return true;
+    }
+    if let Some(mount) = normalize_windows_mount_path(&norm) {
+        let m = mount.trim_end_matches('/').to_ascii_lowercase();
+        if matches!(
+            m.as_str(),
+            "c:" | "c:/*" | "c:/windows" | "c:/windows/system32" | "c:/users"
+        ) {
+            return true;
+        }
     }
     matches!(
         stripped.to_ascii_lowercase().as_str(),
@@ -1352,7 +2044,9 @@ fn is_catastrophic_rm_target(raw: &str) -> bool {
             | "/boot"
             | "/system"
             | "c:"
+            | "c:/*"
             | "c:/windows"
+            | "c:/windows/system32"
             | "c:/users"
     )
 }
@@ -1481,6 +2175,24 @@ mod tests {
             "rm -rf /",
             "rm -rf ~",
             "rm -rf *",
+            "rm -rf ./*",
+            "cd .. && rm -rf *",
+            "cd .. && rm -rf app",
+            "cd / && rm -rf etc",
+            "cd /c/Windows && rm -rf System32",
+            "cd /cygdrive/c/Users && rm -rf *",
+            "pushd .. && rm -rf .",
+            "find . -delete",
+            "cd .. && find . -delete",
+            "find . -name \"*\" -delete",
+            "find . -exec rm -rf {} +",
+            "find . -print0 | xargs -0 rm -rf",
+            "ls | xargs rm -rf",
+            "xargs rm -rf",
+            "Remove-Item -Recurse -Force C:\\Windows\\System32",
+            "Remove-Item -Path C:\\* -Recurse -Force",
+            "Remove-Item -Recurse -Force ~/*",
+            "Get-ChildItem | Remove-Item -Recurse -Force",
             "mkfs.ext4 /dev/sda1",
             "dd if=/dev/zero of=/dev/sda bs=1M",
             "chmod -R 777 /",
@@ -1510,9 +2222,18 @@ mod tests {
             "git remote add origin https://github.com/joey-zhou/hookwall.git",
             "cargo test --all-targets",
             "cargo build --release",
+            "cargo clean",
             "npm test",
             "rm -rf ./target",
+            "rm -rf ./dist",
             "rm -rf node_modules dist",
+            "cd packages/web && rm -rf ./dist",
+            "find ./dist -delete",
+            "find . -name \"*.tmp\" -delete",
+            "find ./dist -type f | xargs rm -rf",
+            "find . -name \"*.log\" | xargs rm -f",
+            "Remove-Item -Recurse -Force ./dist",
+            "Remove-Item -Recurse -Force .\\dist",
             "curl -s http://localhost:8080/health",
             "curl -X POST http://127.0.0.1:3000/api/ping -d '{\"ok\":true}'",
             "cat .env.example",

@@ -20,7 +20,7 @@ inputs:
     required: false
     default: "hookwall.sarif"
   version:
-    description: hookwall release tag to download (e.g. `latest` or `v0.3.0`).
+    description: hookwall release tag to download (e.g. `latest` or `v0.4.0`).
     required: false
     default: "latest"
   fail-on-findings:

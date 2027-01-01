@@ -2,6 +2,25 @@
 
 All notable changes to `hookwall` are documented in this file.
 
+## [0.4.0] - 2027-01-01
+
+### Added
+- **Compound Shell & Implicit Destructive Target Guard (`src/inspect/shell.rs`, `src/inspect/pathguard.rs`)**:
+  - Added stateful `effective_cwd` tracking across chained `cd` / `pushd` / `popd` / `Set-Location` segments (`&&`, `;`, `\n`) so implicit deletes such as `cd .. && rm -rf *`, `cd .. && rm -rf app`, `cd / && rm -rf etc`, and `pushd .. && rm -rf .` are blocked.
+  - Added cross-platform Git Bash / Cygwin / WSL mount path normalization (`/c/...`, `/cygdrive/c/...`, `/mnt/c/...`) and raw backslash preservation for Windows destructive paths (`C:\Windows\System32`, `C:\*`).
+  - Added detection for un-narrowed `find . -delete`, `find . -exec rm -r`, standalone and piped `xargs rm -rf`, and PowerShell `Remove-Item -Recurse -Force` (including `Get-ChildItem | Remove-Item -Recurse -Force`) while keeping `rm -rf ./dist`, `cargo clean`, `find ./dist -delete`, `find . -name "*.tmp" -delete`, `find ./dist -type f | xargs rm -rf`, and `Remove-Item -Recurse -Force .\dist` at zero false positives.
+- **Multi-Workspace Credential Domain Isolation (`[workspace_profiles]` in `src/policy.rs`)**:
+  - Added `[workspace_profiles.<name>]` support binding project roots to isolated credential domains (`allowed_credentials`, `denied_paths`, `allow_paths`, `allow_domains`, `isolate_global_credentials`).
+  - Emits `WORKSPACE_CREDENTIAL_ISOLATION` (critical) when an agent in workspace A accesses workspace B, workspace B's bound credentials, or global `~/.aws` / `~/.ssh` / `~/.npmrc` / `~/.kube` / `~/.docker` / `~/.gnupg` credentials outside its own `allowed_credentials` — enforced across both file tools and chained shell commands (`cd ../b && cat credentials.json`), and never bypassed by global `[allowlist].paths`.
+- **Upgraded `hookwall doctor` Health Check (`src/main.rs`, `src/adapter/mod.rs`, `src/semantic.rs`, `src/ui.rs`)**:
+  - Added `--json` structured output and ANSI-colorized text report (respecting `NO_COLOR`).
+  - Added read-only hook probes for **Windsurf**, **Cline**, and **Gemini CLI** alongside the 6 managed adapters (Claude Code, OpenCode, Cursor, OpenClaw, Codex CLI, Hermes Agent).
+  - Added policy validation (`workspace_profiles` non-empty `root` check & summary) and optional loopback ONNX sidecar `/health` connectivity probing (`probe_sidecar`, strictly enforcing loopback-only endpoints and failing open when unreachable).
+
+### Changed
+- Added `WORKSPACE_` rule prefix recognition to `hookwall allow` and terminal alert headline/guidance for `WORKSPACE_CREDENTIAL_ISOLATION`.
+- Updated `bucket/hookwall.json` Scoop manifest template, `action.yml` version example, and bilingual `README.md` / `README_CN.md` for `v0.4.0`.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

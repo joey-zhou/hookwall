@@ -1,7 +1,11 @@
 use std::env;
 
+use serde::{Deserialize, Serialize};
+
+use crate::adapter::AgentHookStatus;
 use crate::event::{Decision, Finding, HookEvent, InspectionReport};
 use crate::scan::ScanReport;
+use crate::semantic::SidecarHealth;
 
 const BOX_WIDTH: usize = 74;
 
@@ -262,6 +266,10 @@ fn suggested_allow_command(event: &HookEvent, finding: Option<&Finding>) -> Stri
         "CHAINDROP_FIREWALL_TAMPER" => {
             "hookwall allow --path <target>  # must be run by you, never by the agent".to_string()
         }
+        "WORKSPACE_CREDENTIAL_ISOLATION" => {
+            "edit [workspace_profiles] in ~/.hookwall/config.toml to adjust allowed_credentials"
+                .to_string()
+        }
         _ => format!("hookwall allow --rule {}", f.rule_id),
     }
 }
@@ -316,6 +324,7 @@ fn headline_for_rule(rule_id: &str) -> &'static str {
         "MCP_TOOL_POISONING" => "MCP Tool Poisoning Blocked",
         "MCP_TOOL_RUG_PULL" => "MCP Tool Rug Pull Blocked (Schema Mutated)",
         "SECRET_FILE_READ" | "SECRET_FILE_WRITE" => "Sensitive Credential File Protected",
+        "WORKSPACE_CREDENTIAL_ISOLATION" => "Workspace Credential Isolation Violation",
         "SHELL_SECRET_EXFIL" => "Outbound Credential Exfiltration Blocked",
         "SHELL_GIT_EXFIL" => "Unauthorized Git Remote/Push Exfiltration Blocked",
         "SHELL_PIPE_TO_EXEC" => "Remote Pipe-to-Shell Execution Blocked",
@@ -326,6 +335,187 @@ fn headline_for_rule(rule_id: &str) -> &'static str {
         "SEMANTIC_PROMPT_INJECTION" => "Local ONNX Semantic Prompt Injection Blocked",
         _ => "Security Threat Intercepted",
     }
+}
+
+/// Structured policy section inside `DoctorReport`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyDoctorStatus {
+    pub path: String,
+    pub state: String,
+    pub valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub mode: String,
+    pub fail_open: bool,
+    pub min_block_severity: String,
+    pub allowlist_paths: usize,
+    pub allowlist_domains: usize,
+    pub allowlist_rules: usize,
+    pub allowlist_packages: usize,
+    pub workspace_profiles: Vec<String>,
+}
+
+/// Structured audit chain section inside `DoctorReport`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditDoctorStatus {
+    pub path: String,
+    pub valid: bool,
+    pub total_records: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broken_at_seq: Option<u64>,
+    pub detail: String,
+}
+
+/// Structured latency diagnostic section inside `DoctorReport`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchmarkDoctorStatus {
+    pub iterations: u32,
+    pub local_engine_avg_us: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_pipe_min_ms: Option<f64>,
+}
+
+/// Complete JSON-serializable report emitted by `hookwall doctor [--json]`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub version: String,
+    pub healthy: bool,
+    pub agents: Vec<AgentHookStatus>,
+    pub policy: PolicyDoctorStatus,
+    pub audit: AuditDoctorStatus,
+    pub sidecar: SidecarHealth,
+    pub benchmark: BenchmarkDoctorStatus,
+}
+
+/// Render a colorized `hookwall doctor` health report (respects `NO_COLOR`).
+pub fn render_doctor_report(report: &DoctorReport, use_color: bool) -> String {
+    let (green, yellow, red, cyan, dim, bold, reset) = if use_color {
+        (
+            "\x1b[38;2;46;213;115m\x1b[1m",
+            "\x1b[38;2;255;165;2m\x1b[1m",
+            "\x1b[38;2;255;71;87m\x1b[1m",
+            "\x1b[38;2;112;161;255m\x1b[1m",
+            "\x1b[90m",
+            "\x1b[97;1m",
+            "\x1b[0m",
+        )
+    } else {
+        ("", "", "", "", "", "", "")
+    };
+
+    let overall = if report.healthy {
+        format!("{green}[HEALTHY]{reset}")
+    } else {
+        format!("{red}[ISSUES]{reset}")
+    };
+
+    let mut out = String::with_capacity(1024);
+    out.push_str(&format!(
+        "{bold}hookwall doctor — v{}{reset} {overall} {dim}(#![forbid(unsafe_code)]){reset}\n",
+        report.version
+    ));
+    out.push_str(&format!("{dim}{}{reset}\n", "=".repeat(BOX_WIDTH)));
+
+    out.push_str(&format!("{cyan}Coding Agent Hooks:{reset}\n"));
+    for agent in &report.agents {
+        let badge = if agent.hooked {
+            format!("{green}HOOKED  {reset}")
+        } else if agent.detected && agent.managed {
+            format!("{yellow}UNHOOKED{reset}")
+        } else if agent.detected {
+            format!("{cyan}DETECTED{reset}")
+        } else {
+            format!("{dim}absent  {reset}")
+        };
+        let mode = if agent.managed { "" } else { " (probe)" };
+        out.push_str(&format!(
+            "  [{badge}] {:<12}{mode:<8} | {}\n",
+            agent.name, agent.config_path
+        ));
+    }
+
+    out.push_str(&format!("\n{cyan}Policy Config:{reset}\n"));
+    let pol_badge = if report.policy.valid {
+        format!("{green}[OK]{reset}")
+    } else {
+        format!("{red}[ERROR]{reset}")
+    };
+    out.push_str(&format!(
+        "  Path       : {} ({}) {pol_badge}\n",
+        report.policy.path, report.policy.state
+    ));
+    if let Some(ref err) = report.policy.error {
+        out.push_str(&format!("  Error      : {red}{err}{reset}\n"));
+    } else {
+        out.push_str(&format!(
+            "  Mode       : {} | fail_open: {} | min_block: {}\n",
+            report.policy.mode, report.policy.fail_open, report.policy.min_block_severity
+        ));
+        out.push_str(&format!(
+            "  Allowlist  : {} path(s), {} domain(s), {} rule(s), {} package(s)\n",
+            report.policy.allowlist_paths,
+            report.policy.allowlist_domains,
+            report.policy.allowlist_rules,
+            report.policy.allowlist_packages
+        ));
+        let profiles = if report.policy.workspace_profiles.is_empty() {
+            "none".to_string()
+        } else {
+            format!(
+                "{} ({})",
+                report.policy.workspace_profiles.len(),
+                report.policy.workspace_profiles.join(", ")
+            )
+        };
+        out.push_str(&format!("  Workspaces : {profiles}\n"));
+    }
+
+    out.push_str(&format!(
+        "\n{cyan}Audit Log Integrity (SHA-256 Hash Chain):{reset}\n"
+    ));
+    let audit_badge = if report.audit.valid {
+        format!("{green}[OK]{reset}")
+    } else {
+        format!("{red}[TAMPERED]{reset}")
+    };
+    out.push_str(&format!("  Path       : {}\n", report.audit.path));
+    out.push_str(&format!(
+        "  Status     : {audit_badge} — {}\n",
+        report.audit.detail
+    ));
+
+    out.push_str(&format!("\n{cyan}Optional Loopback ONNX Sidecar:{reset}\n"));
+    let sc_badge = match report.sidecar.status.as_str() {
+        "ok" | "reachable" => format!("{green}[OK]{reset}"),
+        "disabled" => format!("{dim}[OFF]{reset}"),
+        "unreachable" => format!("{yellow}[WARN]{reset}"),
+        _ => format!("{red}[ERROR]{reset}"),
+    };
+    out.push_str(&format!(
+        "  Endpoint   : {} (model: {})\n",
+        report.sidecar.endpoint, report.sidecar.model_id
+    ));
+    out.push_str(&format!(
+        "  Status     : {sc_badge} — {}\n",
+        report.sidecar.detail
+    ));
+
+    out.push_str(&format!(
+        "\n{cyan}Latency Diagnostics (Target: <1ms local / <5ms end-to-end):{reset}\n"
+    ));
+    let local_ms = report.benchmark.local_engine_avg_us / 1000.0;
+    let lat_color = if local_ms < 1.0 { green } else { yellow };
+    out.push_str(&format!(
+        "  Local Eng  : {lat_color}{:.1} us avg ({:.3} ms over {} runs){reset}\n",
+        report.benchmark.local_engine_avg_us, local_ms, report.benchmark.iterations
+    ));
+    if let Some(proc_ms) = report.benchmark.cli_pipe_min_ms {
+        out.push_str(&format!(
+            "  CLI Pipe   : {proc_ms:.2} ms (min of 3 cold-start runs)\n"
+        ));
+    }
+
+    out
 }
 
 struct Palette {

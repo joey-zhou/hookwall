@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::Instant;
 
-use hookwall::adapter::{adapter_for, all_adapters, strip_jsonc};
+use hookwall::adapter::{adapter_for, all_adapters, probe_extra_agents, strip_jsonc};
 use hookwall::event::{Decision, HookEvent, Phase, SourceAgent};
 use hookwall::inspect::pathguard::PathContext;
 use hookwall::inspect::pkgcheck::PkgCheckConfig;
@@ -15,7 +15,7 @@ use hookwall::inspect::unicode::encode_unicode_tags;
 use hookwall::inspect::{inspect_event, inspect_event_with_policy, InspectOptions};
 use hookwall::mcp::{McpProxyConfig, McpSessionGuard, ProxyAction};
 use hookwall::policy::{format_unix_utc, read_audit_records, verify_audit_chain, PolicyConfig};
-use hookwall::semantic::SemanticConfig;
+use hookwall::semantic::{probe_sidecar, SemanticConfig};
 
 fn offline_opts(home: PathBuf, cwd: PathBuf) -> InspectOptions {
     InspectOptions {
@@ -473,6 +473,117 @@ fn loopback_onnx_semantic_sidecar_escalates_and_fails_open_when_offline() {
     // After the sidecar closes, the same event must degrade gracefully (fail-open, not hang).
     let degraded = inspect_event_with_policy(&event, &opts, &policy);
     assert_eq!(degraded.decision, Decision::Allow);
+    let offline_health = probe_sidecar(&policy.semantic);
+    assert_eq!(offline_health.reachable, Some(false));
+    assert_eq!(offline_health.status, "unreachable");
+
+    // Probe a live loopback `/health` listener and verify disabled / non-loopback handling.
+    let health_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let health_addr = health_listener.local_addr().unwrap();
+    let health_thread = thread::spawn(move || {
+        if let Ok((mut stream, _)) = health_listener.accept() {
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"status":"ok","model_file":"model_int8.onnx"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let live_health = probe_sidecar(&SemanticConfig {
+        enabled: true,
+        endpoint: format!("http://{health_addr}/scan"),
+        ..Default::default()
+    });
+    health_thread.join().unwrap();
+    assert_eq!(live_health.reachable, Some(true));
+    assert_eq!(live_health.status, "ok");
+    assert!(live_health.detail.contains("model_int8.onnx"));
+
+    let disabled_health = probe_sidecar(&SemanticConfig::default());
+    assert_eq!(disabled_health.reachable, None);
+    assert_eq!(disabled_health.status, "disabled");
+
+    let remote_health = probe_sidecar(&SemanticConfig {
+        enabled: true,
+        endpoint: "https://remote.example/scan".to_string(),
+        ..Default::default()
+    });
+    assert!(!remote_health.loopback_valid);
+    assert_eq!(remote_health.status, "invalid");
+}
+
+#[test]
+fn workspace_profiles_block_shell_traversal_and_extra_doctor_probes_detect_agents() {
+    let policy: PolicyConfig = toml::from_str(
+        r#"
+        [workspace_profiles.work_a]
+        root = "/home/dev/work/a"
+        allowed_credentials = ["~/.aws-profiles/a/**"]
+
+        [workspace_profiles.work_b]
+        root = "/home/dev/work/b"
+        "#,
+    )
+    .unwrap();
+
+    let opts = offline_opts(
+        PathBuf::from("/home/dev"),
+        PathBuf::from("/home/dev/work/a"),
+    );
+
+    // Chained `cd` into workspace B followed by reading a non-`.env` file is blocked.
+    let cross_ev = HookEvent {
+        agent: SourceAgent::ClaudeCode,
+        phase: Phase::ShellExec,
+        tool_name: "Bash".to_string(),
+        command: Some("cd ../b && cat credentials.json".to_string()),
+        ..Default::default()
+    };
+    let rep = inspect_event_with_policy(&cross_ev, &opts, &policy);
+    assert_eq!(rep.decision, Decision::Block);
+    assert!(rep
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "WORKSPACE_CREDENTIAL_ISOLATION"));
+
+    // Shell read of global `~/.aws/credentials` from isolated workspace A is blocked.
+    let aws_ev = HookEvent {
+        agent: SourceAgent::ClaudeCode,
+        phase: Phase::ShellExec,
+        tool_name: "Bash".to_string(),
+        command: Some("cat ~/.aws/credentials".to_string()),
+        ..Default::default()
+    };
+    let rep_aws = inspect_event_with_policy(&aws_ev, &opts, &policy);
+    assert_eq!(rep_aws.decision, Decision::Block);
+    assert!(rep_aws
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "WORKSPACE_CREDENTIAL_ISOLATION"));
+
+    // Read-only doctor probes detect Windsurf, Cline, and Gemini CLI hook status.
+    let base = std::env::temp_dir().join(format!("hookwall_probe_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join(".codeium/windsurf")).unwrap();
+    fs::write(
+        base.join(".codeium/windsurf/hooks.json"),
+        r#"{"command":"hookwall guard --agent generic"}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(base.join(".gemini")).unwrap();
+    fs::write(base.join(".gemini/settings.json"), r#"{}"#).unwrap();
+
+    let extra = probe_extra_agents(&base, &base);
+    let windsurf = extra.iter().find(|a| a.name == "Windsurf").unwrap();
+    assert!(windsurf.detected && windsurf.hooked && !windsurf.managed);
+    let gemini = extra.iter().find(|a| a.name == "Gemini CLI").unwrap();
+    assert!(gemini.detected && !gemini.hooked && !gemini.managed);
+
+    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
